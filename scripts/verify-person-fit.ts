@@ -77,8 +77,7 @@ cheekRig.dispose();
 // Oblique tracking must use current measured anatomy rather than a stale frontal template.
 const rigid = new StableEyewearPose();
 const reference = face().pose;
-rigid.update(reference, 0);
-const learned = reference.surface.map(p => p.clone());
+const accepted = rigid.update(reference, 0);
 let rawSurfaceTravel = 0, filteredSurfaceTravel = 0, maxSurfaceError = 0;
 let previousRawSurface: THREE.Vector3[] | null = null;
 let previousFilteredSurface: THREE.Vector3[] | null = null;
@@ -90,6 +89,16 @@ for (let i=1; i<=90; i++) {
     position:reference.position.clone().sub(reference.bridge).applyQuaternion(q).add(bridge)};
   if (previousRawSurface) for (let j=0; j<pose.surface.length; j++) rawSurfaceTravel += pose.surface[j].distanceTo(previousRawSurface[j]);
   const fit = rigid.update(pose,i*1000/30);
+  if (i === 1) {
+    // The first discontinuous sample holds the whole accepted pose, including
+    // anatomy. Never combine the held transform with rejected new temples.
+    assert(fit.bridge.equals(accepted.bridge), 'Uncorroborated jump moved the bridge');
+    assert(fit.quaternion.equals(accepted.quaternion), 'Uncorroborated jump rotated the frame');
+    assert(fit.leftTemple.equals(accepted.leftTemple) && fit.rightTemple.equals(accepted.rightTemple),
+      'Rejected pose mixed new temples with the held head transform');
+    assert.deepEqual(fit.surface, accepted.surface, 'Rejected pose changed the held face surface');
+    continue;
+  }
   if (previousFilteredSurface) for (let j=0; j<fit.surface.length; j++) filteredSurfaceTravel += fit.surface[j].distanceTo(previousFilteredSurface[j]);
   fit.surface.forEach((p,j) => { maxSurfaceError = Math.max(maxSurfaceError, p.distanceTo(pose.surface[j])); });
   previousRawSurface = pose.surface.map(p => p.clone());

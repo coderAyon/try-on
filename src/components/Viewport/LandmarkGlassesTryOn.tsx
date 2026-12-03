@@ -8,6 +8,7 @@ import { EyewearRig, eyewearPose, landmarkWorld, StableEyewearPose, faceSkullPos
 import { generateStudioEnvironment } from '../../utils/environmentGenerator';
 import { openTryOnCamera, cameraErrorMessage } from '../../utils/cameraAccess';
 import { createFaceDetector, sanitizeEmscriptenEnvironment } from '../../utils/faceDetector';
+import { placeEyewear } from '../../utils/sharedEyewearPlacement';
 
 export const LandmarkGlassesTryOn: React.FC<JeelizGlassesTryOnProps & { onCameraStateChange?: (message: string, error: string) => void }> = (props) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -91,20 +92,13 @@ export const LandmarkGlassesTryOn: React.FC<JeelizGlassesTryOnProps & { onCamera
         const pose = rawPose ? poseStabilizer.update(rawPose, now) : null;
         const rig = rigRef.current;
         const fit = propsRef.current.calibration;
+        let fittedFaceWidth: number | undefined;
+        if (pose) { lostFrames = 0; lastGoodPoseAt = now; }
         if (pose && rig) {
-          lostFrames = 0; lastGoodPoseAt = now;
-          const scale = rig.fittedFaceScale(pose, now)
-            * (fit?.scale ?? 1) * (63 + (fit?.ipdOffsetMm ?? 0)) / 63;
-          root.position.copy(rig.fittedPosition(pose, scale, now));
-          root.position.addScaledVector(pose.yAxis, (fit?.verticalOffsetMm ?? 0) * pose.eyeSpan / 63);
-          root.position.addScaledVector(pose.zAxis, (fit?.depthOffsetMm ?? 0) * pose.eyeSpan / 63);
-          root.quaternion.copy(pose.quaternion); root.scale.setScalar(scale); root.updateMatrixWorld(true);
-          const leftEar = root.worldToLocal(pose.leftTemple.clone());
-          const rightEar = root.worldToLocal(pose.rightTemple.clone());
-          rig.fitTemples(leftEar, rightEar, now);
+          const { faceWidth } = placeEyewear(root, rig, pose, now, fit);
+          fittedFaceWidth = Math.round(faceWidth / rig.eyeDistance * 63);
           // A measured face surface hides the far branch. A skull volume fills
           // the open back of the face mesh, including the forehead/hair region.
-          const faceWidth = leftEar.distanceTo(rightEar);
           const skullPose = faceSkullPose(pose);
           skull.position.copy(skullPose.position); skull.quaternion.copy(skullPose.quaternion);
           skull.scale.copy(skullPose.scale); skull.visible = true;
@@ -127,21 +121,7 @@ export const LandmarkGlassesTryOn: React.FC<JeelizGlassesTryOnProps & { onCamera
               const p = landmarkWorld(landmarks[i], sourceWidth, sourceHeight); ctx.fillRect(p.x + width / 2 - 2, height / 2 - p.y - 2, 4, 4);
             }
           }
-          if (now - lastUi > 150) {
-            setDetected(true);
-            const angles = new THREE.Euler().setFromQuaternion(pose.quaternion, 'YXZ');
-            const measurementAngles = new THREE.Euler().setFromQuaternion(rawPose!.quaternion, 'YXZ');
-            const frontal = Math.abs(measurementAngles.y) < .22 && Math.abs(measurementAngles.x) < .22 && Math.abs(measurementAngles.z) < .22;
-            const faceMeasurements = frontal
-              ? measurementSampler.add(landmarks, sourceWidth, sourceHeight)
-              : undefined;
-            propsRef.current.onStatsUpdate?.({ fps: currentFps, faceDetected: true, landmarksCount: landmarks.length,
-              estimatedIpdMm: 63 + (fit?.ipdOffsetMm ?? 0), trackingConfidence: 0, depthOcclusionActive: true,
-              headYaw: Math.round(THREE.MathUtils.radToDeg(angles.y)), headPitch: Math.round(THREE.MathUtils.radToDeg(angles.x)),
-              headRoll: Math.round(THREE.MathUtils.radToDeg(angles.z)), faceMeasurements, faceWidthMm: Math.round(faceWidth / rig.eyeDistance * 63) });
-            lastUi = now;
-          }
-        } else {
+        } else if (!pose) {
           // A one-frame detector miss should not make the glasses blink out.
           // Hold the last fitted pose briefly, then hide and reacquire cleanly.
           const withinDropoutGrace = lastGoodPoseAt > 0 && now - lastGoodPoseAt < 140;
@@ -151,6 +131,19 @@ export const LandmarkGlassesTryOn: React.FC<JeelizGlassesTryOnProps & { onCamera
             propsRef.current.onStatsUpdate?.({ fps: currentFps, faceDetected: false, landmarksCount: 0, estimatedIpdMm: 63,
               trackingConfidence: 0, depthOcclusionActive: false, headYaw: 0, headPitch: 0, headRoll: 0 });
           }
+        }
+        // Face analysis belongs to camera detection, not CAD loading/fitting.
+        // Always measure fresh raw anatomy, independently of the render filter.
+        if (rawPose && now - lastUi > 150) {
+          setDetected(true);
+          const angles = new THREE.Euler().setFromQuaternion(rawPose.quaternion, 'YXZ');
+          const faceMeasurements = measurementSampler.add(landmarks, sourceWidth, sourceHeight, rawPose);
+          propsRef.current.onStatsUpdate?.({ fps: currentFps, faceDetected: true, landmarksCount: landmarks.length,
+            estimatedIpdMm: 63 + (fit?.ipdOffsetMm ?? 0), trackingConfidence: 0, depthOcclusionActive: !!rig,
+            headYaw: Math.round(THREE.MathUtils.radToDeg(angles.y)), headPitch: Math.round(THREE.MathUtils.radToDeg(angles.x)),
+            headRoll: Math.round(THREE.MathUtils.radToDeg(angles.z)), faceMeasurements,
+            faceMeasurementIssue: measurementSampler.issue, faceWidthMm: fittedFaceWidth });
+          lastUi = now;
         }
         renderer.render(scene, camera);
         counted++;

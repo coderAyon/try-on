@@ -112,17 +112,48 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
  */
 chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendResponse) => {
   if (message.type === 'FETCH_IMAGE_DATA_URL' && message.payload?.url) {
-    fetch(message.payload.url)
+    let imageUrl: URL;
+    try {
+      imageUrl = new URL(message.payload.url);
+      if (!['http:', 'https:'].includes(imageUrl.protocol) || imageUrl.username || imageUrl.password) {
+        throw new Error('Only public HTTP(S) product image URLs are supported.');
+      }
+    } catch (error) {
+      sendResponse({ success: false, error: error instanceof Error ? error.message : 'Invalid product image URL.' });
+      return false;
+    }
+    fetch(imageUrl.href, { signal: AbortSignal.timeout(10000), redirect: 'follow' })
       .then(async (res) => {
+        const finalUrl = new URL(res.url);
+        if (!['http:', 'https:'].includes(finalUrl.protocol) || finalUrl.username || finalUrl.password) {
+          throw new Error('The product image redirect used an unsupported URL.');
+        }
+        const contentType = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase() || '';
+        const isGenericStream = contentType === 'application/octet-stream' || contentType === 'binary/octet-stream' || !contentType;
+        if (!res.ok || (!contentType.startsWith('image/') && !isGenericStream)) {
+          throw new Error(`Product image unavailable (${res.status}; ${contentType || 'unknown type'}).`);
+        }
+        const declaredLength = Number(res.headers.get('content-length') || 0);
+        if (declaredLength > 16 * 1024 * 1024) throw new Error('Product image exceeds the 16 MB processing limit.');
         const buffer = await res.arrayBuffer();
+        if (buffer.byteLength > 16 * 1024 * 1024) throw new Error('Product image exceeds the 16 MB processing limit.');
         const bytes = new Uint8Array(buffer);
+        let mime = contentType.startsWith('image/') ? contentType : 'image/png';
+        if (!contentType.startsWith('image/')) {
+          if (bytes[0] === 0xff && bytes[1] === 0xd8) mime = 'image/jpeg';
+          else if (bytes[0] === 0x89 && bytes[1] === 0x50) mime = 'image/png';
+          else if (bytes[0] === 0x52 && bytes[1] === 0x49) mime = 'image/webp';
+          else if (bytes[0] === 0x47 && bytes[1] === 0x49) mime = 'image/gif';
+          else if (/\.jpe?g(\?|$)/i.test(finalUrl.pathname)) mime = 'image/jpeg';
+          else if (/\.webp(\?|$)/i.test(finalUrl.pathname)) mime = 'image/webp';
+          else if (/\.svg(\?|$)/i.test(finalUrl.pathname)) mime = 'image/svg+xml';
+        }
         const chunkSize = 16384;
         const chunks: string[] = [];
         for (let i = 0; i < bytes.length; i += chunkSize) {
           chunks.push(String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunkSize))));
         }
         const base64 = btoa(chunks.join(''));
-        const mime = res.headers.get('content-type') || 'image/png';
         sendResponse({ success: true, dataUrl: `data:${mime};base64,${base64}` });
       })
       .catch((err) => {

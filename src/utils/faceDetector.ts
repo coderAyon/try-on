@@ -18,17 +18,17 @@ export function sanitizeEmscriptenEnvironment() {
   } catch {}
 }
 
-export async function createFaceDetector(runningMode: 'IMAGE' | 'VIDEO', numFaces = 1) {
+export async function createFaceDetector(runningMode: 'IMAGE' | 'VIDEO', numFaces = 1, assets = '/tracking', delegate: 'GPU' | 'CPU' = 'GPU') {
   sanitizeEmscriptenEnvironment();
-  const files = await FilesetResolver.forVisionTasks('/tracking/wasm');
+  const files = await FilesetResolver.forVisionTasks(`${assets}/wasm`);
   const confidence = runningMode === 'VIDEO'
     ? { minFaceDetectionConfidence: .6, minFacePresenceConfidence: .6, minTrackingConfidence: .6 }
     : { minFaceDetectionConfidence: .3, minFacePresenceConfidence: .35 };
   try {
     sanitizeEmscriptenEnvironment();
-    return await FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: '/tracking/face_landmarker.task', delegate: 'GPU' }, runningMode, numFaces, ...confidence });
+    return await FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: `${assets}/face_landmarker.task`, delegate }, runningMode, numFaces, ...confidence });
   } catch {
     sanitizeEmscriptenEnvironment();
-    return await FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: '/tracking/face_landmarker.task', delegate: 'CPU' }, runningMode, numFaces, ...confidence });
+    return await FaceLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: `${assets}/face_landmarker.task`, delegate: 'CPU' }, runningMode, numFaces, ...confidence });
   }
 }

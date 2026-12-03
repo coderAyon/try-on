@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import { selectOpticalMask } from '../src/shared-ar/neuralOpticalRefinement';
+const w=160,h=80,center={x:40,y:40},other={x:120,y:40};
+const contour=(radius:number)=>Array.from({length:128},(_,i)=>({x:center.x+radius*Math.cos(i*2*Math.PI/128),y:center.y+radius*Math.sin(i*2*Math.PI/128)}));
+const lens={center,outer:contour(27),inner:contour(24),color:[0,0,0] as [number,number,number],opacity:1};
+const mask=(r:number)=>Uint8Array.from({length:w*h},(_,i)=>Number(Math.hypot(i%w-center.x,Math.floor(i/w)-center.y)<=r));
+const valid={mask:mask(24),score:.85};
+assert(selectOpticalMask([valid],w,h,lens,other));
+assert.equal(selectOpticalMask([{mask:new Uint8Array(w*h).fill(1),score:.999}],w,h,lens,other),null);
+assert.equal(selectOpticalMask([{mask:mask(7),score:.999}],w,h,lens,other),null);
+assert.equal(selectOpticalMask([{...valid,score:NaN}],w,h,lens,other),null);
+assert.equal(selectOpticalMask([{...valid,score:.5}],w,h,lens,other),null);
+assert.equal(selectOpticalMask([{mask:new Uint8Array(2),score:.99}],w,h,lens,other),null);
+assert.equal(selectOpticalMask([valid],w,h,{...lens,center:{x:-1,y:40}},other),null);
+assert.equal(selectOpticalMask([valid],w,h,lens,center),null);
+const chosen=selectOpticalMask([{mask:mask(7),score:.999},valid],w,h,lens,other);
+assert.equal(chosen?.score,.85);
+console.log('PASS: nine optical-mask gates, including high-confidence fragments/background and invalid inputs');

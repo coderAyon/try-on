@@ -36,7 +36,8 @@ export type ExtensionMessageType =
   | 'CLEAR_HISTORY'
   | 'CHECK_STATUS'
   | 'FETCH_IMAGE_DATA_URL'
-  | 'SHOW_INPAGE_MIRROR';
+  | 'SHOW_INPAGE_MIRROR'
+  | 'START_IMAGE_PICKER';
 
 export interface ExtensionMessage {
   type: ExtensionMessageType;

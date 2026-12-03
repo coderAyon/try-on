@@ -70,6 +70,14 @@ export const AIFitAdvisorModal: React.FC<Props> = ({ isOpen, onClose, onSelectPr
   }, [isOpen, measurement, mirror]);
   if (!isOpen) return null;
   const result = measurement ? suggestFrames(measurement, products) : null;
+  const scanMessages = {
+    'turn-forward': 'Face the camera straight on and keep your head level.',
+    'move-closer': 'Move a little closer so your face is large enough to measure.',
+    'keep-visible': 'Keep your forehead, chin and both cheeks inside the preview.',
+    'relax-mouth': 'Relax your face and gently close your mouth for a consistent scan.',
+    'invalid': 'The face landmarks are unclear. Improve the lighting and face forward.',
+  };
+  const measurementMessage = stats.faceMeasurementIssue ? scanMessages[stats.faceMeasurementIssue] : '';
   const scanPhase = !cameraEnabled || !stats.faceDetected ? 0 : progress < 35 ? 1 : progress < 75 ? 2 : 3;
   const scanPhases = ['Camera ready', 'Face detected', 'Measuring face', 'Comparing shapes', 'Preparing picks'];
   return <div className="fit-modal-backdrop" onClick={onClose}>
@@ -92,7 +100,7 @@ export const AIFitAdvisorModal: React.FC<Props> = ({ isOpen, onClose, onSelectPr
           <div className="fit-scan-progress" role="status" aria-label={`Face analysis ${progress}%`}>
             <div className="fit-scan-steps">{scanPhases.slice(1).map((phase, index) => <span key={phase} className={scanPhase >= index + 1 ? 'is-complete' : ''}>{index < 2 ? <ScanFace size={14} /> : <Ruler size={14} />}{phase}</span>)}</div>
             <div className="fit-progress-track"><span style={{ width: `${progress}%` }} /></div>
-            <span className="fit-scan-status">{cameraError || cameraMessage || (stats.faceDetected ? `Analyzing face proportions · ${progress}%` : 'Centre your face in the live preview.')}</span>
+            <span className="fit-scan-status">{cameraError || cameraMessage || measurementMessage || (stats.faceDetected ? `Measuring fresh face samples · ${progress}%` : 'Centre your face in the live preview.')}</span>
           </div>
           <button className="frame-capture" onClick={() => { startScan(); onEnableCamera(); }}><RefreshCw size={14} /> Restart scan</button>
         </>}</div> : <div className="fit-results fit-results-enter">
@@ -103,8 +111,9 @@ export const AIFitAdvisorModal: React.FC<Props> = ({ isOpen, onClose, onSelectPr
               <h3 style={{ margin: 0 }}>{result.confidence < 40 ? 'Mixed / uncertain' : result.shape}</h3>
               <span className="fit-confidence-badge">{result.confidence}% shape similarity</span>
             </div>
-            <p style={{ marginTop: '8px' }}>{result.confidence < 40 ? 'Your proportions do not closely match one shape. These frame suggestions use the nearest match; try another scan facing straight ahead.' : result.reason}</p>
-            <p><strong>Recommended frame shape: {result.recommendedShape ?? 'No suitable models available'}</strong>. {result.confidence < 40 ? `Showing options for the nearest proportion match (${result.shape.toLowerCase()}).` : `Showing frames selected for your estimated ${result.shape.toLowerCase()} proportions.`}</p>
+            <p style={{ marginTop: '8px' }}>{result.reason}</p>
+            {result.confidence < 40 && <p>Your proportions sit between the reference shapes. The suggestions use the nearest match, rather than a definite shape diagnosis.</p>}
+            <p><strong>First suggested frame shape: {result.recommendedShape ?? 'No suitable models available'}</strong>. Ranked using your measured proportions and available frame dimensions.</p>
             {result.scores && (
               <div className="fit-scores-breakdown">
                 <span className="fit-scores-title">YOUR PROPORTION MATCH · ALL FACE SHAPES</span>
@@ -132,14 +141,15 @@ export const AIFitAdvisorModal: React.FC<Props> = ({ isOpen, onClose, onSelectPr
           <span>Jaw / cheek taper <strong>{measurement!.jawToCheek.toFixed(2)}x</strong></span>
           <span>Forehead / cheek <strong>{measurement!.foreheadToCheek.toFixed(2)}x</strong></span>
           <span>Forehead / jaw ratio <strong>{(measurement!.foreheadToJaw ?? (measurement!.foreheadToCheek / (measurement!.jawToCheek || 1))).toFixed(2)}x</strong></span>
-          {measurement!.chinToJaw && <span>Chin / jaw taper <strong>{measurement!.chinToJaw.toFixed(2)}x</strong></span>}
+          {measurement!.chinToJaw && <span>Lower-chin / jaw span <strong>{measurement!.chinToJaw.toFixed(2)}x</strong></span>}
+          {measurement!.cheekToEye && <span>Cheek width / eye spacing <strong>{measurement!.cheekToEye.toFixed(2)}x</strong></span>}
         </div>
         <h3 className="fit-section-title">Recommended frame shape</h3>
         <div className="fit-shapes">{result.shapes.map(shape => <div key={shape}><ShapePreview shape={shape} /><span>{shape === 'Flat' ? 'Soft flat / browline' : shape}</span></div>)}</div>
-        <h3 className="fit-section-title">{result.recommendedShape ? `All ${result.recommendedShape.toLowerCase()} frames for you · ${result.frames.length} models` : 'No matching frames in this catalog yet'}</h3>
-        <div className="fit-products">{result.frames.map(({ product, shape }) => <button key={product.id} data-fit-product={product.id} aria-pressed={activeProduct.id === product.id} onClick={() => onSelectProduct(product)}><ProductThumbnail product={product} /><span className="detail-label">{shape} frame</span><h4>{product.brand} · {product.name}</h4><p>{result.shape} styling match: {result.reason}</p><p>{product.frameMaterial} · {product.polarized ? 'Polarized' : 'Non-polarized'} · {product.uvProtection}</p><p>Lens {product.dimensions.lensWidth} mm · Bridge {product.dimensions.bridgeWidth} mm · Temple {product.dimensions.templeLength} mm</p><span className="fit-try">{activeProduct.id === product.id ? 'Comparing now' : 'Compare on my face'} <ArrowRight size={13} /></span></button>)}</div>
+        <h3 className="fit-section-title">{result.frames.length ? `Frames ranked for your proportions · ${result.frames.length} models` : 'No matching frames in this catalog yet'}</h3>
+        <div className="fit-products">{result.frames.map(({ product, shape, fitNote }) => <button key={product.id} data-fit-product={product.id} aria-pressed={activeProduct.id === product.id} onClick={() => onSelectProduct(product)}><ProductThumbnail product={product} /><span className="detail-label">{shape} frame</span><h4>{product.brand} · {product.name}</h4><p>{fitNote}</p><p>{product.frameMaterial} · {product.polarized ? 'Polarized' : 'Non-polarized'} · {product.uvProtection}</p><p>Lens {product.dimensions.lensWidth} mm · Bridge {product.dimensions.bridgeWidth} mm · Temple {product.dimensions.templeLength} mm</p><span className="fit-try">{activeProduct.id === product.id ? 'Comparing now' : 'Compare on my face'} <ArrowRight size={13} /></span></button>)}</div>
       </div>}
-      <footer>Measured on your device using MediaPipe face landmarks. Shape suggestions are styling estimates; no face photo is uploaded for this analysis.</footer>
+      <footer>Measured on your device using MediaPipe face landmarks. Shape and width suggestions are approximate, not a measured prescription or guaranteed fit. No face photo is uploaded for this analysis.</footer>
     </div>
   </div>;
 };

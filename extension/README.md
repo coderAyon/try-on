@@ -1,111 +1,84 @@
-# Lumen Anywhere - Browser Extension (Manifest V3)
+# Lumen Anywhere browser extension
 
-Virtual sunglasses try-on browser extension for **Microsoft Edge** and **Google Chrome**.
+Current build: **1.3.8**. Supports Chrome and Microsoft Edge.
 
-After rebuilding with `npm run build:extension`, reload the extension on
-`edge://extensions` or `chrome://extensions`, then refresh the shopping tab.
-The in-page mirror uses bundled MediaPipe iris landmarks and keeps camera frames
-inside the browser. Use a front-facing product photo: angled product shots cannot
-be fully corrected by a 2D overlay. Size, Nose, and drag controls allow fine tuning.
-Run `node scripts/verify-extension-mirror.cjs` to check the unpacked extension,
-local WASM loading, eye fitting, face loss, and reflection cleanup in Chrome.
+## Build and load
 
-Browse any e-commerce or fashion website (Amazon, Ray-Ban, Prada, Oakley, etc.), hover over any sunglasses image, click **"Try This Frame"**, and instantly try it on your face using real-time 3D AR face tracking with realistic depth occlusion!
-
----
-
-## 📁 Architecture Overview
-
-```
-/extension
-├── manifest.json             # Manifest V3 configuration (Edge & Chrome)
-├── icons/                    # 16px, 32px, 48px, 128px extension icons
-├── dist/                     # Compiled production bundles
-│   ├── background/
-│   │   └── service-worker.js # Event-driven MV3 service worker
-│   ├── content/
-│   │   ├── content-script.js # E-commerce image scanner & detection
-│   │   └── overlay.css       # Glassmorphism floating badge styling
-│   └── popup/
-│       ├── index.html        # Premium AI SaaS popup interface
-│       └── assets/           # React + Tailwind bundled assets
-└── src/
-    ├── background/
-    │   └── service-worker.ts # Tab orchestrator & context menu handler
-    ├── content/
-    │   ├── content-script.ts # MutationObserver & hover overlay
-    │   └── overlay.css       # Floating badge CSS
-    ├── popup/
-    │   ├── Popup.tsx         # Modern glassmorphism React popup
-    │   ├── main.tsx
-    │   ├── index.html
-    │   └── popup.css
-    ├── utils/
-    │   ├── domScanner.ts
-    │   ├── imageExtractor.ts # Max-res srcset, lazy-load & metadata parser
-    │   ├── sunglassesDetector.ts # Multi-stage heuristic & semantic classifier
-    │   └── storage.ts        # chrome.storage.local persistence
-    └── types/
-        └── index.ts          # Extension TypeScript contracts
-```
-
----
-
-## 🚀 How to Install & Test in Microsoft Edge (Primary Target)
-
-1. Open **Microsoft Edge**.
-2. Navigate to: `edge://extensions/`
-3. Toggle on **Developer mode** in the left sidebar.
-4. Click **"Load unpacked"**.
-5. Select this directory:
-   ```
-   d:\STUDY\8th sem\project\sunglass_trial\extension
-   ```
-6. The **Lumen Anywhere - Virtual Sunglasses Try-On** extension is now installed and active!
-
----
-
-## 🌐 How to Install & Test in Google Chrome
-
-1. Open **Google Chrome**.
-2. Navigate to: `chrome://extensions/`
-3. Toggle on **Developer mode** in the top-right corner.
-4. Click **"Load unpacked"**.
-5. Select the `extension` folder.
-
----
-
-## 🛠️ How to Rebuild After Edits
-
-To regenerate icons and compile all TypeScript bundles:
+Run these commands from the project root:
 
 ```bash
+npm install
+npm run prepare:optical-model
 npm run build:extension
 ```
 
-To run the main web app dev server alongside the extension:
+The optical model installer is needed only when the pinned local weights are
+missing. It downloads the weights and verifies their checksums. The extension
+build bundles the models, WASM runtime and required licenses.
+
+1. Open `chrome://extensions` or `edge://extensions`.
+2. Enable Developer mode and choose **Load unpacked**.
+3. Select this project's `extension` folder, which contains `manifest.json`.
+4. After rebuilding, reload the extension and refresh the shopping tab.
+5. The mirror header should display **1.3.8**.
+
+Create a distributable archive with `npm run package:extension`. The existing
+unpacked extension can run without the local web app server.
+
+## Try on a frame
+
+Hover over a detected sunglasses image and choose **Try This Frame**, or use
+the image's right-click menu. Allow camera access when prompted. The mirror
+provides frame size, nose position, reset and snapshot controls.
+
+If permission or tracking becomes stale after an extension reload, refresh the
+shopping tab. Check camera access in the browser and Windows settings if the
+camera cannot start. Camera streams stop when the mirror closes.
+
+## Image processing and fitting
+
+The extension selects the displayed product image, prefers available original
+resolution, removes supported backgrounds and normalizes source roll and
+perspective when reliable. Local optical segmentation refines lens openings
+while retaining measured exterior rims, source textures and optical anchors.
+The reconstructed front has curved lenses, beveled rims and estimated arms.
+
+Bundled face landmarks drive shared fitting, nasal and arm contact, depth
+occlusion and motion filtering. Camera tracking follows decoded video frames
+with one inference in flight. Camera frames stay in the browser. Hover over the
+fit badge to inspect the actual processing path and source resolution.
+
+Preparation may take up to one minute. One photograph does not fully reveal
+hidden arm geometry, materials or dimensions; severe perspective, background
+ambiguity and overlapping photographed arms can still limit the result.
+
+## Source layout
+
+- `src/background/`: extension messages, image acquisition and context menu.
+- `src/content/`: image scanning, hover controls, mirror and camera composition.
+- `src/tracker/`: extension-owned detector and shared WebGL renderer.
+- `src/utils/`: source extraction, product cutout and frame preparation.
+- `src/vision/`: local optical segmentation worker and model integration.
+- `src/popup/`: extension popup.
+- `dist/`: generated bundles, tracker resources and local AI weights.
+
+The renderer and fitting modules are shared with the web app under
+`../src/shared-ar/` and `../src/utils/`.
+
+## Regression checks
+
+Run from the project root after building the extension:
 
 ```bash
-npm run dev
+node scripts/verify-extension-mirror.cjs
+node scripts/verify-extension-hover-click.cjs
+node scripts/verify-real-image-rendering.cjs
+node scripts/verify-extension-camera-lifecycle.cjs
+node scripts/verify-image-rim-render.cjs
+npx tsx scripts/verify-pose-motion-continuity.ts
 ```
 
----
-
-## ✨ Key Features
-
-1. **Intelligent Image Extraction**:
-   - Resolves `srcset`, `data-src`, `data-zoom-image`, and Amazon dynamic JSON `data-a-dynamic-image`.
-   - Traverses DOM to extract brand names, product titles, and prices.
-2. **Lightweight Sunglasses Detection**:
-   - Aspect ratio and dimension filters.
-   - Rejects banners, logos, icons, avatars, and unrelated elements.
-   - Semantic signals: matches keywords (`sunglasses`, `shades`, `polarized`, `aviator`, `wayfarer`, etc.).
-3. **Floating "Try This Frame" Badge**:
-   - Glassmorphic design with subtle purple glow and micro-animations.
-   - Non-intrusive hover trigger.
-4. **Context Menu Integration**:
-   - Right-click any image on the web -> *"Try on these sunglasses with Lumen AR"*.
-5. **AR Try-On Engine Bridge**:
-   - Connects to your live 3D try-on engine (`http://localhost:3000/#try-on?frame=...`).
-   - Removes image background and builds an authentic curved 3D eyewear mesh with optical pupil alignment.
-   - Real-time MediaPipe face landmarks, head rotation (yaw/pitch/roll), and depth occlusion behind ears and face!
+Retained verification scripts cover camera lifecycle, source fidelity, fitting,
+model identity and rendering. Generated screenshots, reports and logs belong in
+ignored `scratch/`, which can be emptied after verification. Browser checks use
+controlled inputs; they do not replace physical webcam testing.

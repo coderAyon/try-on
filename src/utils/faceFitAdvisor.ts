@@ -1,21 +1,37 @@
 import * as THREE from 'three';
-import { FaceMeasurements, FaceShape, SunglassesProduct } from '../types';
+import { FaceMeasurements, FaceShape, SunglassesProduct, TrackingStats } from '../types';
 import { Landmark, eyewearPose, landmarkWorld } from './landmarkEyewear';
 
 export class FaceMeasurementSampler {
   private value: FaceMeasurements | undefined;
+  issue: TrackingStats['faceMeasurementIssue'];
 
   reset() {
     this.value = undefined;
+    this.issue = undefined;
   }
 
   current(): FaceMeasurements | undefined {
     return this.value ? { ...this.value } : undefined;
   }
 
-  add(points: Landmark[], width: number, height: number, existingPose?: any): FaceMeasurements | undefined {
+  add(points: Landmark[], width: number, height: number, existingPose?: NonNullable<ReturnType<typeof eyewearPose>>): FaceMeasurements | undefined {
+    this.value = undefined; this.issue = undefined;
+    if (points.length < 468) { this.issue = 'invalid'; return undefined; }
     const pose = existingPose ?? eyewearPose(points, width, height);
-    if (!pose) return undefined;
+    if (!pose) { this.issue = 'invalid'; return undefined; }
+    const angles = new THREE.Euler().setFromQuaternion(pose.quaternion, 'YXZ');
+    // The forehead/chin axis includes anatomical depth even in a frontal view.
+    // A 0.22-radian pitch gate rejected both bundled frontal portraits.
+    if (Math.abs(angles.y) > .28 || Math.abs(angles.x) > .42 || Math.abs(angles.z) > .25) {
+      this.issue = 'turn-forward'; return undefined;
+    }
+    if ([10, 152, 234, 454].some(i => points[i].x < .015 || points[i].x > .985 || points[i].y < .015 || points[i].y > .985)) {
+      this.issue = 'keep-visible'; return undefined;
+    }
+    if (Math.abs(points[454].x - points[234].x) < .12) { this.issue = 'move-closer'; return undefined; }
+    const mouthGap = landmarkWorld(points[13], width, height).distanceTo(landmarkWorld(points[14], width, height)) / pose.eyeSpan;
+    if (mouthGap > .12) { this.issue = 'relax-mouth'; return undefined; }
 
     let cheek: number;
     let jaw: number;
@@ -31,8 +47,8 @@ export class FaceMeasurementSampler {
       // 132 & 361: Preauricular ramus / upper jaw contour
       // 103 & 332: Frontotemporal forehead / temples
       // 127 & 356: Temporal peaks
-      // 148 & 377: Lateral chin contour
-      // 10 & 152: Trichion (top of forehead) to menton (chin tip)
+      // 148 & 377: Narrow terminal chin contour (not the lower-jaw width)
+      // 10 & 152: Upper face-mesh boundary to chin tip (not a measured hairline)
       const s = pose.surface;
       cheek = Math.abs(s[454].x - s[234].x);
       const jawGonion = Math.abs(s[397].x - s[172].x);
@@ -67,6 +83,7 @@ export class FaceMeasurementSampler {
       foreheadToCheek: forehead / (cheek || 1),
       foreheadToJaw: forehead / (jaw || 1),
       chinToJaw: chin / (jaw || 1),
+      cheekToEye: pose.surface ? cheek : cheek / pose.eyeSpan,
     };
 
     // Filter anatomical anomalies (e.g. tracking glitch)
@@ -75,6 +92,7 @@ export class FaceMeasurementSampler {
       !Number.isFinite(raw.jawToCheek) || raw.jawToCheek < 0.45 || raw.jawToCheek > 1.3 ||
       !Number.isFinite(raw.foreheadToCheek) || raw.foreheadToCheek < 0.45 || raw.foreheadToCheek > 1.3
     ) {
+      this.issue = 'invalid';
       return undefined;
     }
 
@@ -90,6 +108,7 @@ export class FaceMeasurementSampler {
 const ratioKeys = ['heightToWidth', 'jawToCheek', 'foreheadToCheek'] as const;
 export function measurementsDiffer(a: FaceMeasurements, b: FaceMeasurements) {
   return ratioKeys.some(key => Math.abs(a[key] - b[key]) > (key === 'heightToWidth' ? .06 : .045))
+    || (a.cheekToEye !== undefined && b.cheekToEye !== undefined && Math.abs(a.cheekToEye-b.cheekToEye) > .12)
     || Math.abs((a.chinToJaw ?? .44) - (b.chinToJaw ?? .44)) > .06;
 }
 
@@ -114,6 +133,7 @@ export class FaceMeasurementScan {
     const ratios = {
       heightToWidth: median('heightToWidth')!, jawToCheek: median('jawToCheek')!,
       foreheadToCheek: median('foreheadToCheek')!, chinToJaw: median('chinToJaw'),
+      cheekToEye: median('cheekToEye'),
     };
     const raw = { ...ratios, foreheadToJaw: ratios.foreheadToCheek / ratios.jawToCheek };
     return { ...raw, ...scoreFaceArchetypes(raw), samples: this.readings.length, measuredAt: sample.measuredAt };
@@ -179,18 +199,19 @@ export function scoreFaceArchetypes(m: {
   chinToJaw?: number;
 }): { shape: FaceShape; confidence: number; scores: Record<FaceShape, number> } {
   const { heightToWidth: hW, jawToCheek: jC, foreheadToCheek: fC, foreheadToJaw: fJ } = m;
-  const cJ = m.chinToJaw ?? 0.44;
+  // Landmarks 148/377 measure the small terminal chin segment, not the wider
+  // lower jaw. Comparing that ~0.2 ratio to a 0.46 lower-jaw prototype suppressed
+  // Square scores across real faces. Keep it descriptive until calibrated;
+  // shape ranking uses the consistently defined cheek/jaw/forehead ratios.
 
   // 1. Square:
   // Strong angular jaw (jC ~ 0.88), broad forehead (fC ~ 0.86),
-  // balanced parallel temple-to-jaw ratio (fJ ~ 1.00), compact/moderate height (hW ~ 1.20),
-  // broad blunt chin (cJ >= 0.48).
+  // balanced parallel temple-to-jaw ratio (fJ ~ 1.00), compact/moderate height (hW ~ 1.20).
   const sqDist =
     Math.pow((jC - 0.88) / 0.07, 2) * 1.5 +
     Math.pow((fC - 0.86) / 0.08, 2) * 0.9 +
     Math.pow((fJ - 0.99) / 0.09, 2) * 1.1 +
-    Math.pow((hW - 1.20) / 0.12, 2) * 0.8 +
-    (cJ < 0.46 ? Math.pow((0.46 - cJ) / 0.05, 2) * 0.6 : 0);
+    Math.pow((hW - 1.20) / 0.12, 2) * 0.8;
 
   // 2. Round:
   // Compact face height (hW ~ 1.17, length roughly equals width),
@@ -275,27 +296,27 @@ export function getPersonalizedAdvice(shape: FaceShape, m: FaceMeasurements): { 
     case 'Oval':
       return {
         shapes: ['Square', 'Oval', 'Aviator', 'Flat'],
-        reason: `Your balanced face length (${hW}x width) and gently tapered jawline (${jC}x) provide exceptional styling versatility. Structured square frames, wayfarers, and aviators preserve your natural facial balance with refined sophistication.`,
+        reason: `Face length is ${hW}x cheek width; jaw width is ${jC}x cheek width. These proportions are closest to the oval reference. Try structured frames and compare their width live.`,
       };
     case 'Round':
       return {
         shapes: ['Square', 'Flat', 'Geometric', 'Aviator'],
-        reason: `Your facial length and cheek width are evenly balanced (${hW}x) with a soft jawline (${jC}x). Angular, rectangular, and geometric frames introduce crisp architectural lines that contrast soft curves and visually elongate your silhouette.`,
+        reason: `Face length is ${hW}x cheek width; jaw width is ${jC}x cheek width. These proportions are closest to the round reference. Angular frames offer a contrasting outline.`,
       };
     case 'Square':
       return {
         shapes: ['Round', 'Oval', 'Aviator'],
-        reason: `Your strong, chiseled jawline (${jC}x) and broad forehead (${fC}x) define a confident profile. Rounded, curved, and oval frame silhouettes gracefully soften angular lines to achieve harmonious, modern balance.`,
+        reason: `Jaw width is ${jC}x cheek width and forehead width is ${fC}x. These proportions are closest to the square reference. Rounded and oval frames offer a softer outline.`,
       };
     case 'Heart':
       return {
         shapes: ['Aviator', 'Round', 'Oval'],
-        reason: `Your broad forehead (${fC}x) gently tapers to a slender jaw and pointed chin (${jC}x). Aviators and rounded silhouettes with wider bottom profiles balance upper face width and draw soft focus downward.`,
+        reason: `Forehead width is ${fC}x cheek width; jaw width is ${jC}x. These proportions are closest to the heart reference. Aviators and rounded frames are options to compare.`,
       };
     case 'Diamond':
       return {
         shapes: ['Oval', 'Round', 'Flat'],
-        reason: `Your sculpted cheekbones are the dramatic focal point, with a tapered forehead (${fC}x) and jawline (${jC}x). Gentle curves, oval contours, and browline silhouettes highlight your cheekbones while softening temple lines.`,
+        reason: `Forehead width is ${fC}x cheek width; jaw width is ${jC}x. These proportions are closest to the diamond reference. Compare oval, round and browline frames.`,
       };
   }
 }
@@ -307,22 +328,32 @@ export function suggestFrames(measurements: FaceMeasurements, products: Sunglass
     .map((product, order) => {
       const fShape = frameShape(product);
       const isDirectMatch = product.suitableFaceShapes?.includes(shape) ? 1 : 0;
-      return { product, shape: fShape, order, isDirectMatch };
+      // Width is an explicitly approximate tie-breaker, not an IPD measurement.
+      // Imported library dimensions are placeholders, so do not score their fit.
+      const nominalWidth = product.brand !== 'Model Library'
+        ? product.dimensions.lensWidth * 2 + product.dimensions.bridgeWidth + 10 : null;
+      const widthDifference = nominalWidth !== null && measurements.cheekToEye
+        ? Math.abs(nominalWidth / 63 - measurements.cheekToEye) : null;
+      const widthScore = widthDifference === null ? 0 : 1 - Math.min(1, widthDifference / .6);
+      const styleScore = (adviceData.shapes.length - adviceData.shapes.indexOf(fShape)) * 12;
+      return { product, shape: fShape, order, isDirectMatch, widthDifference,
+        rank: styleScore + isDirectMatch * 3 + widthScore * 20,
+        fitNote: widthDifference === null ? 'Compare the frame live to check its width.'
+          : widthDifference < .15 ? 'Closer nominal width match for your measured proportions.'
+          : nominalWidth! / 63 > measurements.cheekToEye! ? 'A wider nominal option; compare the sides live.'
+          : 'A narrower nominal option; compare the sides live.' };
     })
     .filter(item => adviceData.shapes.includes(item.shape))
     .sort((a, b) => {
-      const rankA = adviceData.shapes.indexOf(a.shape);
-      const rankB = adviceData.shapes.indexOf(b.shape);
-      if (rankA !== rankB) return rankA - rankB;
-      if (a.isDirectMatch !== b.isDirectMatch) return b.isDirectMatch - a.isDirectMatch;
-      return a.order - b.order;
+      if (a.rank !== b.rank) return b.rank - a.rank;
+      return a.product.id.localeCompare(b.product.id);
     });
 
-  const recommendedShape = ranked[0]?.shape ?? adviceData.shapes[0] ?? null;
+  const recommendedShape = ranked[0]?.shape ?? null;
   const frames = ranked;
   return {
     shape,
-    shapes: [...new Set(ranked.map(item => item.shape))],
+    shapes: adviceData.shapes.filter(shape => ranked.some(item => item.shape === shape)),
     recommendedShape,
     reason: adviceData.reason,
     confidence: measurements.confidence ?? 0,

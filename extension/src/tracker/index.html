@@ -1,3 +1,31 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>Lumen local face tracker</title></head>
-<body><script type="module" src="./main.ts"></script></body></html>
+<html style="background: transparent !important; background-color: transparent !important;">
+<head>
+  <meta charset="utf-8">
+  <title>Lumen local face tracker</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: transparent !important;
+      background-color: transparent !important;
+      overflow: hidden;
+    }
+    canvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      position: relative;
+      z-index: 1;
+      transform: scaleX(-1);
+      background: transparent !important;
+      background-color: transparent !important;
+    }
+  </style>
+</head>
+<body style="background: transparent !important; background-color: transparent !important;">
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>

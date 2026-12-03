@@ -71,6 +71,8 @@ export interface FaceMeasurements {
   foreheadToCheek: number;
   foreheadToJaw?: number;
   chinToJaw?: number;
+  /** Measured cheek width / eye-centre spacing; independent of camera distance. */
+  cheekToEye?: number;
   shape?: FaceShape;
   confidence?: number;
   scores?: Record<FaceShape, number>;
@@ -91,6 +93,7 @@ export interface TrackingStats {
   distanceCm?: number;
   faceWidthMm?: number;
   faceMeasurements?: FaceMeasurements;
+  faceMeasurementIssue?: 'turn-forward' | 'move-closer' | 'keep-visible' | 'relax-mouth' | 'invalid';
 }
 
 export interface CalibrationSettings {

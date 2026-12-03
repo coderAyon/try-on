@@ -1,4 +1,10 @@
 # LUMEN VISION — Enterprise Virtual Try-On (VTO)
+
+For the complete device backup and instructions to resume this project on a new
+computer, see [BACKUP-RESTORE.md](BACKUP-RESTORE.md). The encrypted snapshot also
+preserves local configuration, saved data, dependencies and compiled builds;
+keep the separate recovery key outside this project.
+
 ### Matching "Sunglass Hut" (FittingBox Technology) Fidelity | CSE Final Year Capstone Project
 
 **LUMEN VISION** is an enterprise-grade Virtual Try-On web application engineered with **Three.js WebGL**, **MediaPipe FaceMesh (468 3D landmarks)**, and **React + TypeScript**. It delivers real-time physical optical fidelity, depth occlusion, and facial morphometrics matching the industry standard set by Sunglass Hut and FittingBox.

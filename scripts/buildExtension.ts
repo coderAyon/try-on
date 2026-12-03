@@ -2,6 +2,7 @@ import { build } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import fs from 'fs';
+import { createHash } from 'node:crypto';
 
 const rootDir = process.cwd();
 const extDir = path.resolve(rootDir, 'extension');
@@ -9,9 +10,21 @@ const outDir = path.resolve(extDir, 'dist');
 
 async function buildAll() {
   console.log('🚀 Building Lumen Anywhere Extension (Manifest V3)...');
+  const modelRoot = path.resolve(rootDir, 'public/vision/models');
+  for (const entry of fs.readdirSync(modelRoot, { withFileTypes: true }).filter(item => item.isDirectory())) {
+    const modelDir = path.join(modelRoot, entry.name);
+    const sourcePath = path.join(modelDir, 'SOURCE.json');
+    if (!fs.existsSync(sourcePath)) continue;
+    const modelSource = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+    for (const [file, hash] of Object.entries(modelSource.sha256)) {
+      const actual = createHash('sha256').update(fs.readFileSync(path.join(modelDir, file))).digest('hex');
+      if (actual !== hash) throw new Error(`${entry.name} model checksum failed: ${file}. Run npm run prepare:optical-model.`);
+    }
+  }
 
   // Ensure clean dist directory
   if (fs.existsSync(outDir)) {
+    if (!outDir.startsWith(extDir + path.sep)) throw new Error('Invalid extension output directory');
     fs.rmSync(outDir, { recursive: true, force: true });
   }
   fs.mkdirSync(outDir, { recursive: true });
@@ -21,10 +34,21 @@ async function buildAll() {
     configFile: false,
     root: path.resolve(extDir, 'src/tracker'),
     base: './',
+    worker: { format: 'es' },
     build: { outDir: path.resolve(outDir, 'tracker'), emptyOutDir: true },
   });
+  fs.cpSync(path.resolve(rootDir, 'public/vision/models'), path.resolve(outDir, 'vision/models'), { recursive: true });
+  const runtime = path.resolve(rootDir, 'node_modules/onnxruntime-web/dist');
+  const wasmOutput = path.resolve(outDir, 'vision/wasm');
+  fs.mkdirSync(wasmOutput, { recursive: true });
+  for (const file of ['ort-wasm-simd-threaded.asyncify.mjs', 'ort-wasm-simd-threaded.asyncify.wasm']) {
+    fs.copyFileSync(path.join(runtime,file),path.join(wasmOutput,file));
+  }
+  fs.cpSync(path.resolve(rootDir,'public/vision/licenses'),path.resolve(outDir,'vision/licenses'),{recursive:true});
   fs.cpSync(path.resolve(rootDir, 'public/tracking/wasm'), path.resolve(outDir, 'tracking/wasm'), { recursive: true });
   fs.copyFileSync(path.resolve(rootDir, 'public/tracking/face_landmarker.task'), path.resolve(outDir, 'tracking/face_landmarker.task'));
+  fs.copyFileSync(path.resolve(rootDir, 'public/tracking/face-triangles.json'), path.resolve(outDir, 'tracking/face-triangles.json'));
+  fs.copyFileSync(path.resolve(rootDir, 'public/models/ray-ban_new.glb'), path.resolve(outDir, 'tracking/validation-frame.glb'));
   for (const file of ['LICENSE.txt', 'SOURCE.md']) {
     fs.copyFileSync(path.resolve(rootDir, 'public/tracking', file), path.resolve(outDir, 'tracking', file));
   }

@@ -47,96 +47,87 @@ const COMMON_SUNGLASS_BRANDS = [
  * Parses srcset string and extracts URL with the highest resolution width/density
  */
 export function extractHighestResFromSrcset(srcset: string): string | null {
-  if (!srcset || typeof srcset !== 'string') return null;
-  const entries = srcset.split(',').map((entry) => entry.trim());
-  let bestUrl = '';
-  let bestWidth = 0;
-
-  for (const entry of entries) {
-    const parts = entry.split(/\s+/);
-    if (parts.length >= 2) {
-      const url = parts[0];
-      const descriptor = parts[1];
-      let width = 0;
-      if (descriptor.endsWith('w')) {
-        width = parseInt(descriptor.slice(0, -1), 10);
-      } else if (descriptor.endsWith('x')) {
-        width = parseFloat(descriptor.slice(0, -1)) * 1000;
-      }
-      if (width > bestWidth) {
-        bestWidth = width;
-        bestUrl = url;
-      }
-    } else if (parts.length === 1 && !bestUrl) {
-      bestUrl = parts[0];
-    }
-  }
-
-  return bestUrl || null;
+  return parseSrcset(srcset)[0]?.url || null;
 }
 
-/**
- * Handles Amazon's special data-a-dynamic-image attribute (JSON object of URL -> [w, h])
- */
-function extractFromAmazonDynamicJson(element: HTMLElement): string | null {
-  const dynamicAttr = element.getAttribute('data-a-dynamic-image');
-  if (!dynamicAttr) return null;
-  try {
-    const parsed = JSON.parse(dynamicAttr);
-    let bestUrl = '';
-    let maxPixels = 0;
-    for (const [url, dims] of Object.entries(parsed)) {
-      if (Array.isArray(dims) && dims.length >= 2) {
-        const area = (dims[0] as number) * (dims[1] as number);
-        if (area > maxPixels) {
-          maxPixels = area;
-          bestUrl = url;
-        }
-      }
+function parseSrcset(srcset: string): { url: string; size: number }[] {
+  const candidates: { url: string; size: number }[] = [];
+  // URLs in srcset may contain commas (data URLs, signed CDN paths). Only a
+  // trailing comma or the comma following a descriptor ends a candidate.
+  const pattern = /[^\s,][^\s]*/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(srcset || ''))) {
+    const token = match[0];
+    if (token.endsWith(',')) {
+      candidates.push({ url: token.replace(/,+$/, ''), size: 1 });
+      continue;
     }
-    return bestUrl || null;
-  } catch {
-    return null;
+    const tail = srcset.slice(pattern.lastIndex);
+    const descriptor = /^\s+(\d+(?:\.\d+)?)(w|x)(?:\s*,|\s*$)/.exec(tail);
+    if (descriptor) {
+      candidates.push({ url: token, size: Number(descriptor[1]) * (descriptor[2] === 'x' ? 1000 : 1) });
+      pattern.lastIndex += descriptor[0].length;
+    } else {
+      // No descriptor is equivalent to 1x. Reject malformed descriptors.
+      const end = /^\s*(?:,|$)/.exec(tail);
+      if (end) { candidates.push({ url: token, size: 1 }); pattern.lastIndex += end[0].length; }
+      else { const comma = srcset.indexOf(',', pattern.lastIndex); pattern.lastIndex = comma < 0 ? srcset.length : comma + 1; }
+    }
   }
+  return candidates.filter(c => c.size > 0).sort((a, b) => b.size - a.size);
 }
 
 /**
  * Upgrades thumbnail URL strings to high-resolution variants for Shopify, Amazon, etc.
  */
 function upgradeImageUrlResolution(rawUrl: string): string {
-  if (!rawUrl) return rawUrl;
-  let url = rawUrl;
-
-  // Shopify: _small, _medium, _compact, _100x100 -> _master or _1600x1600
-  if (url.includes('cdn.shopify.com')) {
-    url = url.replace(/_(small|medium|compact|grande|\d+x\d+)\.(jpg|jpeg|png|webp)/i, '_master.$2');
+  const url = new URL(rawUrl);
+  // Rewriting signed URLs invalidates authentication. Keep query-bearing URLs
+  // verbatim; explicit srcset and zoom URLs provide the reliable alternatives.
+  if (url.search || !/^https?:$/.test(url.protocol)) return rawUrl;
+  if (url.hostname === 'cdn.shopify.com') {
+    url.pathname = url.pathname.replace(/_(small|medium|compact|grande|\d+x\d+)\.(jpg|jpeg|png|webp)$/i, '_master.$2');
+  } else if (/(^|\.)(media-amazon|images-amazon)\.com$/.test(url.hostname)) {
+    url.pathname = url.pathname.replace(/\._[A-Z0-9,_]+_\./, '.');
   }
-
-  // Amazon: remove dynamic crop tokens like ._SX300_ or ._AC_UL320_
-  if (url.includes('media-amazon.com') || url.includes('images-amazon.com')) {
-    url = url.replace(/\._[A-Z0-9,]+_\./, '.');
-  }
-
-  return url;
+  return url.href;
 }
 
 /**
  * Extracts high-res product image URL from any HTML Element
  */
 export function extractHighResImageUrl(element: HTMLElement): string {
-  const raw = extractRawImageUrl(element);
-  if (!raw) return '';
-  try { return new URL(raw, element.ownerDocument.baseURI).href; }
-  catch { return ''; }
+  return extractImageCandidates(element)[0] || '';
 }
 
-function extractRawImageUrl(element: HTMLElement): string {
-  // 1. Amazon dynamic JSON
-  const amazonUrl = extractFromAmazonDynamicJson(element);
-  if (amazonUrl) return upgradeImageUrlResolution(amazonUrl);
+/** High-resolution sources belonging to this image, with the displayed image
+ * retained as a fallback. Never search neighbouring cards or gallery slides. */
+export function extractImageCandidates(element: HTMLElement): string[] {
+  const urls: string[] = [];
+  const resolve = (raw: string | null | undefined): string => {
+    if (!raw?.trim()) return '';
+    try {
+      const url = new URL(raw, element.ownerDocument.baseURI);
+      if (url.username || url.password) return '';
+      return /^(https?:|blob:)$/.test(url.protocol) || /^data:image\//i.test(url.href) ? url.href : '';
+    } catch { return ''; }
+  };
+  const add = (raw: string | null | undefined, upgrade = true) => {
+    const url = resolve(raw);
+    if (!url) return;
+    for (const candidate of upgrade ? [upgradeImageUrlResolution(url), url] : [url]) {
+      if (!urls.includes(candidate)) urls.push(candidate);
+    }
+  };
+  try {
+    const dynamic = JSON.parse(element.getAttribute('data-a-dynamic-image') || '{}');
+    Object.entries(dynamic).map(([url, dims]) => ({ url, dims }))
+      .filter((entry): entry is { url: string; dims: number[] } => Array.isArray(entry.dims) && entry.dims.length >= 2 && entry.dims.every(n => Number.isFinite(n) && n > 0))
+      .sort((a, b) => b.dims[0] * b.dims[1] - a.dims[0] * a.dims[1])
+      .forEach(entry => add(entry.url));
+  } catch { /* Not every site's data attribute contains JSON. */ }
 
-  // 2. High-res data attributes
-  const dataAttributes = [
+  for (const attr of [
     'data-high-res-src',
     'data-zoom-image',
     'data-old-hires',
@@ -144,52 +135,43 @@ function extractRawImageUrl(element: HTMLElement): string {
     'data-zoom',
     'data-original',
     'data-full',
-    'data-src',
-    'data-lazy-src',
     'data-hero-image',
-  ];
+  ]) add(element.getAttribute(attr));
 
-  for (const attr of dataAttributes) {
-    const val = element.getAttribute(attr);
-    if (val && val.trim()) {
-      return upgradeImageUrlResolution(val);
-    }
+  const anchor = element.closest('a[href]');
+  const href = resolve(anchor?.getAttribute('href'));
+  if (href) {
+    const linked = new URL(href);
+    const imageLink = resolve(linked.searchParams.get('imgurl'));
+    if (imageLink) add(imageLink);
+    else if (/\.(jpe?g|png|webp|avif|gif|svg)$/i.test(linked.pathname) || /^(data:|blob:)$/.test(linked.protocol)) add(href);
   }
 
-  // 3. srcset on img or picture source
-  const srcset = element.getAttribute('srcset') || element.getAttribute('data-srcset');
-  if (srcset) {
-    const bestSrcset = extractHighestResFromSrcset(srcset);
-    if (bestSrcset) return upgradeImageUrlResolution(bestSrcset);
+  const img = element instanceof HTMLImageElement ? element : null;
+  const current = resolve(img?.currentSrc);
+  // Let the browser's currentSrc select the active <picture> source. Another
+  // source can be a different angle/product, not simply a larger copy.
+  const picture = element.parentElement?.tagName === 'PICTURE' ? element.parentElement : null;
+  const activeSource = current ? Array.from(picture?.querySelectorAll('source') || []).find(source =>
+    parseSrcset(source.getAttribute('srcset') || '').some(c => resolve(c.url) === current)) : undefined;
+  const responsive = activeSource || element;
+  parseSrcset(responsive.getAttribute('srcset') || responsive.getAttribute('data-srcset') || '').forEach(c => add(c.url));
+  if (!activeSource) {
+    add(element.getAttribute('data-src'));
+    add(element.getAttribute('data-lazy-src'));
   }
-
-  if (element.parentElement && element.parentElement.tagName.toLowerCase() === 'picture') {
-    const sources = element.parentElement.querySelectorAll('source');
-    for (const source of sources) {
-      const srcsetAttribute = source.getAttribute('srcset');
-      if (srcsetAttribute) {
-        const best = extractHighestResFromSrcset(srcsetAttribute);
-        if (best) return upgradeImageUrlResolution(best);
-      }
-    }
+  add(current);
+  if (!activeSource) add(img?.src);
+  if (!img) {
+    const bg = window.getComputedStyle(element).backgroundImage;
+    const match = /^url\(['"]?(.*?)['"]?\)$/.exec(bg);
+    if (match) add(match[1]);
   }
-
-  // 4. Standard img src
-  if (element instanceof HTMLImageElement && element.src) {
-    return upgradeImageUrlResolution(element.currentSrc || element.src);
-  }
-
-  // 5. CSS background-image
-  const style = window.getComputedStyle(element);
-  const bg = style.backgroundImage;
-  if (bg && bg.startsWith('url(')) {
-    const match = /url\(['"]?(.*?)['"]?\)/.exec(bg);
-    if (match && match[1] && !match[1].startsWith('data:')) {
-      return upgradeImageUrlResolution(match[1]);
-    }
-  }
-
-  return '';
+  // Bound retries while always retaining the actually displayed source.
+  const displayed = current || resolve(img?.src);
+  const result = urls.slice(0, 5);
+  if (displayed && !result.includes(displayed)) result.push(displayed);
+  return result;
 }
 
 /**

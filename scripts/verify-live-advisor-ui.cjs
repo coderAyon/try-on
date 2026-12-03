@@ -2,7 +2,7 @@ const puppeteer=require('puppeteer');
 (async()=>{
  const browser=await puppeteer.launch({executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
  try {
- const page=await browser.newPage();await page.goto('http://127.0.0.1:3011');
+ const page=await browser.newPage();await page.goto(process.env.ADVISOR_TEST_URL || 'http://127.0.0.1:3000');
  const result=await page.evaluate(async()=>{
   const {default:React}=await import('/node_modules/.vite/deps/react.js');
   const {default:{createRoot}}=await import('/node_modules/.vite/deps/react-dom_client.js');

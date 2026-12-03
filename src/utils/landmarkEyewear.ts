@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { frameFitScale } from '../data/frameFitProfiles';
 import { LensDepthSurface } from './lensDepthSurface';
+import { NasalContactSurface } from './nasalContact';
+import faceTriangles from '../../public/tracking/face-triangles.json';
 
 export interface Landmark { x: number; y: number; z: number }
 export function landmarkWorld(p: Landmark, width: number, height: number): THREE.Vector3 {
@@ -144,8 +146,12 @@ export class StableEyewearPose {
   private liftRatio = .08;
   private surface: THREE.Vector3[] | null = null;
   private skinProfile: EyewearPose['skinProfile'] | null = null;
+  private lastOutput: EyewearPose | null = null;
+  private pendingOutlier: { bridge: THREE.Vector3; rotation: THREE.Quaternion; span: number; time: number } | null = null;
 
   reset() {
+    this.lastOutput = null;
+    this.pendingOutlier = null;
     this.rotation = null;
     this.previousRotation = null;
     this.localAnchor = null;
@@ -169,6 +175,54 @@ export class StableEyewearPose {
   }
 
   update(pose: EyewearPose, now: number): EyewearPose {
+    // Keep one gross detector spike out of every derivative and smoothing
+    // history. Real sudden movement is accepted on a corroborating sample;
+    // reacquisition after a dropout always starts from the new face directly.
+    if (this.lastOutput && now - this.time <= 250) {
+      const referenceSpan = Math.max(8, this.previousSpan);
+      const positionJump = pose.bridge.distanceTo(this.previousBridge) / referenceSpan;
+      const rotationJump = this.previousRotation?.angleTo(pose.quaternion) ?? 0;
+      const scaleJump = Math.abs(pose.eyeSpan / referenceSpan - 1);
+      const sampleDt = THREE.MathUtils.clamp((now - this.time) / 1000, 1 / 120, .1);
+      // Require confirmation for isolated moderate discontinuities too. The
+      // previous gross-only gate allowed a single 7-degree/8-pixel error to
+      // open the adaptive filter and produce a visible jump and long ringing.
+      // Recent coherent motion widens the gate, preserving fast smooth turns.
+      const positionLimit = .04 + this.bridgeVelocity.length() * sampleDt * 2;
+      const rotationLimit = .08 + this.velocity.length() * sampleDt * 2;
+      const grossJump = positionJump > positionLimit || rotationJump > rotationLimit || scaleJump > .3;
+      if (grossJump) {
+        const pending = this.pendingOutlier;
+        // Confirmation need not stop at the rejected sample. During a real
+        // turn the next sample continues along the same trajectory, especially
+        // on a 12–20 FPS camera. Requiring endpoint proximity held multiple
+        // moving frames before the velocity filter could learn that motion.
+        const continues = (first: THREE.Vector3, next: THREE.Vector3, tolerance: number) => {
+          const length = first.length(), step = next.length();
+          if (!pending || length < tolerance || step < tolerance * .1) return false;
+          const intervalRatio = THREE.MathUtils.clamp((now - pending.time) / Math.max(1, pending.time - this.time), .25, 4);
+          return first.dot(next) > length * step * .85 && step < length * intervalRatio * 2 + tolerance;
+        };
+        const rotationVector = (current: THREE.Quaternion, previous: THREE.Quaternion) => {
+          const delta = current.clone().multiply(previous.clone().invert());
+          if (delta.w < 0) delta.set(-delta.x, -delta.y, -delta.z, -delta.w);
+          const result = new THREE.Vector3(delta.x, delta.y, delta.z), length = result.length();
+          return length > 1e-8 ? result.multiplyScalar(2 * Math.atan2(length, delta.w) / length) : result;
+        };
+        const corroborated = pending && now - pending.time <= 150 &&
+          (pending.bridge.distanceTo(pose.bridge) / referenceSpan < Math.max(.02, positionJump * .45) ||
+            continues(pending.bridge.clone().sub(this.previousBridge), pose.bridge.clone().sub(pending.bridge), referenceSpan * .02)) &&
+          (pending.rotation.angleTo(pose.quaternion) < Math.max(.04, rotationJump * .45) ||
+            continues(rotationVector(pending.rotation, this.previousRotation!), rotationVector(pose.quaternion, pending.rotation), .04)) &&
+          Math.abs(pending.span / Math.max(8, pose.eyeSpan) - 1) < .15;
+        if (!corroborated) {
+          this.pendingOutlier = { bridge: pose.bridge.clone(), rotation: pose.quaternion.clone(), span: pose.eyeSpan, time: now };
+          return { ...this.lastOutput, bridge: this.lastOutput.bridge.clone(), position: this.lastOutput.position.clone(),
+            quaternion: this.lastOutput.quaternion.clone() };
+        }
+      }
+      this.pendingOutlier = null;
+    } else this.pendingOutlier = null;
     const dt = THREE.MathUtils.clamp((now - this.time) / 1000, 1 / 120, 0.1);
     const alpha = (cutoff: number) => 1 - Math.exp(-2 * Math.PI * cutoff * dt);
     const headSpan = pose.scaleSpan && pose.scaleSpan > 8 ? pose.scaleSpan : null;
@@ -307,7 +361,7 @@ export class StableEyewearPose {
       const displacementBonus = Math.max(0, spanDisplacement - 0.012) * 26.0;
 
       // Adaptive cutoff frequency:
-      // - Stationary lock (zoomSpeed === 0, displacement < 1.2%): cutoff = 0.38 Hz guarantees rock-solid, zero-tremor stability ("kapakapi kora jabe na")
+      // - Stationary damping (zoomSpeed === 0, displacement < 1.2%): low cutoff reduces detector noise.
       // - Active zoom / approach response: smoothly scales cutoff up to 4.5+ Hz for fluid, instant zoom in/out
       const spanCutoff = 0.38 + (zoomSpeed * 28.0 + displacementBonus) * rotDamping;
 
@@ -337,7 +391,7 @@ export class StableEyewearPose {
     const filteredTemple = (point: THREE.Vector3) => point.clone().sub(pose.bridge)
       .applyQuaternion(pose.quaternion.clone().invert()).multiplyScalar(eyeSpan / measuredSpan)
       .applyQuaternion(quaternion).add(bridge);
-    return {
+    this.lastOutput = {
       ...pose,
       skinProfile: this.skinProfile ?? pose.skinProfile,
       bridge,
@@ -354,6 +408,7 @@ export class StableEyewearPose {
       yAxis: new THREE.Vector3(0, 1, 0).applyQuaternion(quaternion),
       zAxis: new THREE.Vector3(0, 0, 1).applyQuaternion(quaternion),
     };
+    return this.lastOutput;
   }
 }
 
@@ -393,6 +448,11 @@ export function faceSkullPose(pose: EyewearPose) {
 }
 
 interface RigMesh { mesh: THREE.Mesh; source: Float32Array }
+interface TempleContact {
+  surface: THREE.Vector3[];
+  origin: THREE.Vector3;
+  scale: number;
+}
 
 // Trim the AR copy in model space, before arm deformation. This also handles
 // imported CAD files whose front and hooked arms share a single mesh/material.
@@ -408,6 +468,7 @@ export function trimTryOnTempleTips(geometry: THREE.BufferGeometry, depths: read
   const index = geometry.index;
   const count = index?.count ?? position.count;
   const result = new THREE.BufferGeometry();
+  result.userData = { ...geometry.userData };
   type Vertex = Record<string, number[]>;
   const read = (i: number): Vertex => Object.fromEntries(attributes.map(([name, attribute]) =>
     [name, Array.from({ length: attribute.itemSize }, (_, component) => attribute.getComponent(i, component))]));
@@ -470,6 +531,7 @@ export class EyewearRig {
   private clearanceRatio = 0;
   private clearanceTime: number | null = null;
   private lensDepth: LensDepthSurface | null = null;
+  private nasalContact: NasalContactSurface | null = null;
   private templeTime: number | null = null;
   private meshes: RigMesh[] = [];
   private hingeDepth = -.55;
@@ -481,6 +543,7 @@ export class EyewearRig {
     const inputMeshes: THREE.Mesh[] = [];
     model.traverse(object => { if (object instanceof THREE.Mesh && object.name !== 'contact-shadow') inputMeshes.push(object); });
     const cacheKey = JSON.stringify([model.userData.bridgeExpansion, model.userData.templeContactFraction,
+      model.userData.preserveImageProportions, model.userData.eyeDistance,
       inputMeshes.map(mesh => [mesh.geometry.uuid, mesh.name, mesh.matrixWorld.elements])]);
     const prepared = preparedRigs.get(cacheKey);
     if (prepared) {
@@ -517,7 +580,7 @@ export class EyewearRig {
     const defaultExpansion = model.userData?.bridgeExpansion !== undefined
       ? model.userData.bridgeExpansion
       : (Number.isFinite(innerLensEdge) && innerLensEdge > .2 ? .16 : 0);
-    const bridgeExpansion = Math.max(defaultExpansion, minimumExpansion);
+    const bridgeExpansion = model.userData.preserveImageProportions ? 0 : Math.max(defaultExpansion, minimumExpansion);
     const left = new THREE.Box3(), right = new THREE.Box3();
     model.traverse(object => {
       if (!(object instanceof THREE.Mesh) || object.name === 'contact-shadow') return;
@@ -544,7 +607,7 @@ export class EyewearRig {
     // Image-derived frames have a continuous curved front, not named lenses.
     // Keep that entire surface ahead of the arm deformation/trim boundary.
     for (const { mesh, source } of this.meshes) {
-      if (mesh.name !== 'custom-frame-front') continue;
+      if (mesh.name !== 'custom-frame-front' && mesh.name !== 'custom-frame-volume') continue;
       for (let i = 0; i < source.length; i += 3) {
         lensBounds.expandByPoint(new THREE.Vector3(source[i], source[i + 1], source[i + 2]));
       }
@@ -585,7 +648,7 @@ export class EyewearRig {
       if (model.userData.templeContactFraction || contact.y - this.tails[side].y > .2) this.tails[side].copy(contact);
     });
     this.frontWidth = front.isEmpty() ? 8.8 : Math.max(1, front.max.x - front.min.x);
-    this.eyeDistance = left.isEmpty() || right.isEmpty() ? 4.4 :
+    this.eyeDistance = model.userData.preserveImageProportions || left.isEmpty() || right.isEmpty() ? (model.userData.eyeDistance ?? 4.4) :
       left.getCenter(new THREE.Vector3()).distanceTo(right.getCenter(new THREE.Vector3()));
     // End the visible straight arm slightly ahead of the ear-rest section.
     // Retain the original full-model fit anchors and sizing above: removing a
@@ -640,7 +703,7 @@ export class EyewearRig {
     return now === undefined ? faceBoundedScale(pose, this.frontWidth, scale)
       : this.faceScale.update(pose, this.frontWidth, scale, now);
   }
-  fittedPosition(pose: EyewearPose, scale: number, now?: number) {
+  fittedPosition(pose: EyewearPose, scale: number, now?: number, worldOffset?: THREE.Vector3) {
     const dt = now !== undefined && this.clearanceTime !== null
       ? THREE.MathUtils.clamp((now - this.clearanceTime) / 1000, 1 / 120, .1) : 1 / 30;
     if (now !== undefined) this.clearanceTime = now;
@@ -655,6 +718,7 @@ export class EyewearRig {
       }
       this.lensClearanceBounds = bounds.filter(box => !box.isEmpty());
       this.lensDepth = new LensDepthSurface(this.meshes.filter(({ mesh }) => /lens/i.test(mesh.name)).map(({ mesh }) => mesh.geometry));
+      this.nasalContact = new NasalContactSurface(this.meshes.map(({ mesh }) => mesh.geometry), this.eyeDistance, this.hingeDepth);
       this.lensTop = this.lensClearanceBounds.length
         ? Math.max(...this.lensClearanceBounds.map(box => box.max.y)) : 0;
     }
@@ -664,6 +728,9 @@ export class EyewearRig {
         0, pose.eyeSpan * .08);
       position.addScaledVector(pose.yAxis, -correction);
     }
+    // Evaluate the actual requested seat, including manual x/y/depth controls.
+    // Adding these after contact resolution can move a bridge back into skin.
+    if (worldOffset) position.add(worldOffset);
     if (pose.surface?.length) {
       const inverse = pose.quaternion.clone().invert();
       const localOrigin = position.clone().sub(pose.bridge).applyQuaternion(inverse);
@@ -682,9 +749,12 @@ export class EyewearRig {
           clearance = Math.max(clearance, (point.z - lensZ) * scale + pose.eyeSpan * .012);
         }
       }
-      // Never move the bridge away from its nasal seat to clear a cheek estimate.
-      // A depth-only correction changes screen height sharply during a head nod.
-      const ratio = Math.min(Math.max(0, clearance) / pose.eyeSpan, .06);
+      // Cheek estimates remain tightly bounded. The bridge has a separate
+      // geometry-aware contact constraint; leaving the central gap out of the
+      // lens test let real bridges pass through the nasal saddle during nods.
+      const nasalClearance = this.nasalContact?.clearance(pose.surface, localOrigin, scale, pose.eyeSpan) ?? 0;
+      const ratio = Math.max(Math.min(Math.max(0, clearance) / pose.eyeSpan, .06),
+        Math.min(nasalClearance / pose.eyeSpan, .20));
       // Move immediately when skin would occlude the lens; release gradually
       // to keep the glasses face-locked as the cheek contour changes in 3D.
       this.clearanceRatio = ratio > this.clearanceRatio
@@ -693,13 +763,13 @@ export class EyewearRig {
     }
     return position;
   }
-  fitTemples(leftEar: THREE.Vector3, rightEar: THREE.Vector3, now?: number) {
+  fitTemples(leftEar: THREE.Vector3, rightEar: THREE.Vector3, now?: number, contact?: TempleContact) {
     const dt = now !== undefined && this.templeTime !== null
       ? THREE.MathUtils.clamp((now - this.templeTime) / 1000, 1 / 120, .1) : 1 / 30;
     if (now !== undefined) this.templeTime = now;
     // These are head-local proportions, not screen positions. Reuse the fitted
     // geometry while they remain within roughly a pixel to avoid heavy uploads.
-    if (this.lastLeft && this.lastRight && this.lastLeft.distanceTo(leftEar) < .04 && this.lastRight.distanceTo(rightEar) < .04) return;
+    if (!contact && this.lastLeft && this.lastRight && this.lastLeft.distanceTo(leftEar) < .04 && this.lastRight.distanceTo(rightEar) < .04) return;
     // Filter only head-local arm proportions; the shared head pose stays intact.
     if (!this.lastLeft || !this.lastRight) { this.lastLeft = leftEar.clone(); this.lastRight = rightEar.clone(); }
     else {
@@ -731,12 +801,76 @@ export class EyewearRig {
       positions.needsUpdate = true;
       mesh.geometry.computeBoundingSphere();
     }
+    if (contact?.surface.length === 468) this.fitTempleContact(contact);
+  }
+  private fitTempleContact(contact: TempleContact) {
+    // A temple landmark lies on skin, so targeting its centre alone buries the
+    // inner half of a solid arm. Resolve the arm cross-section against measured
+    // lateral skin, without moving the nasal seat, front or any lens vertex.
+    const skin = contact.surface.map(p => p.clone().multiplyScalar(contact.scale).add(contact.origin));
+    const triangles: THREE.Vector3[][][] = [[], []];
+    for (let i = 0; i < faceTriangles.length; i += 3) {
+      const triangle = [skin[faceTriangles[i]], skin[faceTriangles[i+1]], skin[faceTriangles[i+2]]];
+      if (Math.min(...triangle.map(p => p.z)) > this.hingeDepth) continue;
+      const side = triangle.reduce((sum,p)=>sum+p.x,0) < 0 ? 0 : 1;
+      if (Math.max(...triangle.map(p => Math.abs(p.x))) < this.eyeDistance * .65) continue;
+      triangles[side].push(triangle);
+    }
+    const step = this.frontWidth / 128, gap = this.eyeDistance * .010;
+    const queries = [new Map<string, number>(), new Map<string, number>()];
+    const shifts = [new Map<number, number>(), new Map<number, number>()];
+    const skinAt = (y: number, z: number, side: number) => {
+      const iy = Math.round(y/step), iz = Math.round(z/step), key = `${iy},${iz}`;
+      const cached = queries[side].get(key); if (cached !== undefined) return cached;
+      const sy = iy*step, sz = iz*step, sign = side ? 1 : -1;
+      let outer = -Infinity;
+      for (const [a,b,c] of triangles[side]) {
+        const denominator = (b.z-c.z)*(a.y-c.y)+(c.y-b.y)*(a.z-c.z);
+        if (Math.abs(denominator)<1e-8) continue;
+        const u=((b.z-c.z)*(sy-c.y)+(c.y-b.y)*(sz-c.z))/denominator;
+        const v=((c.z-a.z)*(sy-c.y)+(a.y-c.y)*(sz-c.z))/denominator;
+        if(u<0||v<0||u+v>1)continue;
+        outer=Math.max(outer,sign*(u*a.x+v*b.x+(1-u-v)*c.x));
+      }
+      queries[side].set(key,outer);return outer;
+    };
+    for (const {mesh} of this.meshes) {
+      const p=mesh.geometry.getAttribute('position');
+      for(let i=0;i<p.count;i++) {
+        const x=p.getX(i),y=p.getY(i),z=p.getZ(i);
+        if(z>=this.hingeDepth||Math.abs(x)<this.eyeDistance*.65)continue;
+        const side=x<0?0:1, skinX=skinAt(y,z,side);
+        if(!Number.isFinite(skinX))continue;
+        const shift=THREE.MathUtils.clamp(skinX+gap-Math.abs(x),0,this.eyeDistance*.12);
+        const bin=Math.floor(z/step);
+        // Both ends of the segment receive the constraint. Interpolation moves
+        // the full cross-section together, preserving arm thickness/materials.
+        for(const k of [bin,bin+1])shifts[side].set(k,Math.max(shifts[side].get(k)??0,shift));
+      }
+    }
+    for(const {mesh} of this.meshes) {
+      const p=mesh.geometry.getAttribute('position');
+      for(let i=0;i<p.count;i++) {
+        const x=p.getX(i),z=p.getZ(i);
+        if(z>=this.hingeDepth||Math.abs(x)<this.eyeDistance*.65)continue;
+        const side=x<0?0:1,bin=Math.floor(z/step),t=z/step-bin;
+        const shift=THREE.MathUtils.lerp(shifts[side].get(bin)??0,shifts[side].get(bin+1)??0,t);
+        // Keep the hinge fixed and blend in over a short rearward transition.
+        const blend=THREE.MathUtils.smoothstep(this.hingeDepth-z,0,this.frontWidth*.02);
+        p.setX(i,x+Math.sign(x)*shift*blend);
+      }
+      p.needsUpdate=true;mesh.geometry.computeBoundingSphere();
+    }
   }
   dispose() {
     const materials = new Set<THREE.Material>();
     for (const { mesh } of this.meshes) {
       mesh.geometry.dispose();
-      for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) materials.add(material);
+      for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+        const ownedTexture = material.userData?.ownedTexture as THREE.Texture | undefined;
+        ownedTexture?.dispose();
+        materials.add(material);
+      }
     }
     materials.forEach(material => material.dispose());
   }

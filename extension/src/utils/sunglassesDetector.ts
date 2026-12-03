@@ -1,10 +1,11 @@
-import { extractHighResImageUrl, extractProductContext } from './imageExtractor';
+import { extractImageCandidates, extractProductContext } from './imageExtractor';
 
 export interface DetectionResult {
   isSunglasses: boolean;
   confidence: number;
   reason: string;
   highResUrl: string;
+  imageCandidates?: string[];
   title: string;
   brand: string;
   price?: number;
@@ -27,31 +28,46 @@ const SUNGLASS_KEYWORDS = [
   'browline',
   'tinted lens',
   'eyeglass frame',
+  'frame',
+  'goggles',
+  'specs',
+  'sunnies',
+  'ray-ban',
+  'rayban',
+  'oakley',
+  'prada',
+  'gucci',
+  'versace',
+  'persol',
+  'carrera',
+  'dior',
+  'polaroid',
+  'uv400',
 ];
 
-const NEGATIVE_TOKENS = [
+const DOM_NEGATIVE_TOKENS = [
   'logo',
   'icon',
   'avatar',
-  'badge',
-  'banner',
-  'footer',
   'spinner',
   'rating',
   'payment',
-  'card',
   'flag',
   'sprite',
-  'header',
   'nav',
   'menu',
-  'button',
-  'cart',
-  'search',
-  'user',
-  'profile',
+  'header',
+  'footer',
   'advertisement',
-  'promo',
+];
+
+const URL_NEGATIVE_TOKENS = [
+  'favicon',
+  'sprite',
+  'spinner',
+  'payment-icon',
+  'site-logo',
+  'brand-logo',
 ];
 
 /**
@@ -63,8 +79,9 @@ export function detectSunglassesImage(element: HTMLElement): DetectionResult {
   const width = rect.width || (element instanceof HTMLImageElement ? element.naturalWidth : 0);
   const height = rect.height || (element instanceof HTMLImageElement ? element.naturalHeight : 0);
 
-  // 1. Size Constraints: Must be a substantial product image
-  if (width < 120 || height < 50 || width * height < 10000) {
+  // 1. Size Constraints: include common small product thumbnails while still
+  // excluding tiny UI icons. A portrait lifestyle photo can still show glasses.
+  if (width < 80 || height < 48 || width * height < 6000) {
     return {
       isSunglasses: false,
       confidence: 0,
@@ -75,9 +92,11 @@ export function detectSunglassesImage(element: HTMLElement): DetectionResult {
     };
   }
 
-  // 2. Aspect Ratio: Sunglasses front photos are typically horizontal (1.15 to 4.5)
+  // 2. Reject only extreme banner/strip shapes. Product and lifestyle images
+  // are often portrait, square, or angled, so a narrow front-view ratio gate
+  // hides valid eyewear images before their surrounding text can be considered.
   const aspect = width / height;
-  if (aspect < 0.95 || aspect > 4.8) {
+  if (aspect < 0.45 || aspect > 8) {
     return {
       isSunglasses: false,
       confidence: 0,
@@ -89,7 +108,8 @@ export function detectSunglassesImage(element: HTMLElement): DetectionResult {
   }
 
   // 3. Negative Filter: Reject site logos, icons, banners, navigation graphics
-  const url = extractHighResImageUrl(element);
+  const imageCandidates = extractImageCandidates(element);
+  const url = imageCandidates[0];
   if (!url) {
     return {
       isSunglasses: false,
@@ -101,13 +121,28 @@ export function detectSunglassesImage(element: HTMLElement): DetectionResult {
     };
   }
 
-  const combinedClassAndId = `${element.className} ${element.id} ${element.getAttribute('aria-label') || ''} ${url}`.toLowerCase();
-  for (const token of NEGATIVE_TOKENS) {
-    if (combinedClassAndId.includes(token)) {
+  const domSignature = `${element.className} ${element.id} ${element.getAttribute('aria-label') || ''}`.toLowerCase();
+  for (const token of DOM_NEGATIVE_TOKENS) {
+    if (domSignature.includes(token)) {
       return {
         isSunglasses: false,
         confidence: 0,
         reason: `Filtered by negative token: ${token}`,
+        highResUrl: '',
+        title: '',
+        brand: '',
+      };
+    }
+  }
+
+  let urlPath = url.toLowerCase();
+  try { urlPath = new URL(url).pathname.toLowerCase(); } catch { /* ignore */ }
+  for (const token of URL_NEGATIVE_TOKENS) {
+    if (urlPath.includes(token)) {
+      return {
+        isSunglasses: false,
+        confidence: 0,
+        reason: `Filtered by negative URL token: ${token}`,
         highResUrl: '',
         title: '',
         brand: '',
@@ -161,6 +196,7 @@ export function detectSunglassesImage(element: HTMLElement): DetectionResult {
     confidence: Math.min(1.0, score),
     reason: isSunglasses ? 'Sunglasses image identified' : 'Insufficient sunglasses signals',
     highResUrl: url,
+    imageCandidates,
     title,
     brand,
     price,

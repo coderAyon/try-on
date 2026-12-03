@@ -9,11 +9,13 @@
     "server": "tsx watch server/index.ts",
     "build": "tsx scripts/generateCatalogAPI.ts && tsc && vite build",
     "build:extension": "tsx scripts/generateExtensionIcons.ts && tsx scripts/buildExtension.ts",
+    "prepare:optical-model": "tsx scripts/installOpticalModel.ts",
     "package:extension": "npm run build:extension && tsx scripts/packageExtension.ts",
     "preview": "vite preview"
   },
   "dependencies": {
     "@gradio/client": "^2.7.1",
+    "@huggingface/transformers": "4.3.1",
     "@mediapipe/camera_utils": "^0.3.1675466862",
     "@mediapipe/face_mesh": "^0.4.1633559619",
     "@mediapipe/tasks-vision": "^0.10.32",

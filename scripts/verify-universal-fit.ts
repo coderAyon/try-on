@@ -36,6 +36,44 @@ function face(width: number, height: number, yaw: number, pitch: number, zoom: n
   return eyewearPose(points,640,480)!;
 }
 let combinations = 0;
+// A single gross detector error must not displace the glasses. A coherent
+// second sample must still permit real fast movement rather than freezing.
+const robust = new StableEyewearPose();
+const stable = robust.update(face(1, 1, 0, 0, 1), 1000);
+const spike = face(1, 1, .8, 0, 1);
+spike.bridge.x += spike.eyeSpan * .6;
+spike.position.x += spike.eyeSpan * .6;
+const spikeResult = robust.update(spike, 1033);
+assert(spikeResult.bridge.distanceTo(stable.bridge) < stable.eyeSpan * .03, 'isolated landmark outlier moved the frame');
+const returned = robust.update(face(1, 1, 0, 0, 1), 1066);
+assert(returned.quaternion.angleTo(stable.quaternion) < .02, 'single rotation outlier contaminated smoothing history');
+let moved = returned;
+for (let i = 0; i < 12; i++) {
+  const sample = face(1, 1, .8, 0, 1);
+  sample.bridge.x += sample.eyeSpan * .6; sample.position.x += sample.eyeSpan * .6;
+  moved = robust.update(sample, 1100 + i * 33);
+}
+assert(moved.bridge.distanceTo(stable.bridge) > stable.eyeSpan * .2, 'outlier rejection must release for coherent movement');
+console.log('PASS: isolated pose spikes rejected and sustained movement accepted');
+for (const fps of [20, 30, 60]) {
+  const noiseFilter = new StableEyewearPose();
+  let seed = 17, rawEnergy = 0, filteredEnergy = 0, samples = 0;
+  const noise = () => { seed = (1664525 * seed + 1013904223) >>> 0; return seed / 4294967296 - .5; };
+  for (let i = 0; i < fps * 5; i++) {
+    const clean = face(1, 1, 0, 0, 1);
+    const measured = face(1, 1, noise() * .03, noise() * .03, 1 + noise() * .02);
+    const displacement = noise() * clean.eyeSpan * .018;
+    measured.bridge.x += displacement; measured.position.x += displacement;
+    const result = noiseFilter.update(measured, i * 1000 / fps);
+    if (i > fps * 2) {
+      rawEnergy += measured.bridge.distanceToSquared(clean.bridge);
+      filteredEnergy += result.bridge.distanceToSquared(clean.bridge); samples++;
+    }
+  }
+  const rawRms = Math.sqrt(rawEnergy / samples), filteredRms = Math.sqrt(filteredEnergy / samples);
+  assert(filteredRms < rawRms * .6, `${fps} FPS: stationary translation noise must be reduced by at least 40%`);
+  console.log(`PASS: ${fps} FPS stationary bridge RMS ${rawRms.toFixed(3)} -> ${filteredRms.toFixed(3)} pixels (synthetic input)`);
+}
 for (const width of [.8, 1, 1.2]) for (const height of [.85, 1.15]) {
   for (const dimensions of [[8, 2, 5], [10, 4, 9], [12, 3, 12]]) for (const fps of [20,30,60]) {
     const source = model(...dimensions as [number,number,number]);

@@ -1,0 +1,7 @@
+const assert=require('node:assert/strict');
+const puppeteer=require('puppeteer');const {buildSync}=require('esbuild');
+(async()=>{const browser=await puppeteer.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe'});try{
+const page=await browser.newPage();await page.addScriptTag({content:buildSync({entryPoints:['extension/src/utils/cleanLensOccluders.ts'],bundle:true,write:false,format:'iife',globalName:'Cleanup'}).outputFiles[0].text});
+const result=await page.evaluate(()=>{const canvas=document.createElement('canvas');canvas.width=300;canvas.height=160;const c=canvas.getContext('2d');c.fillStyle='rgba(90,110,130,.5)';c.fillRect(20,30,110,100);c.fillRect(170,30,110,100);c.strokeStyle='#111';c.lineWidth=8;c.strokeRect(20,30,110,100);c.strokeRect(170,30,110,100);c.fillStyle='#333';c.fillRect(72,45,6,55);c.fillStyle='#fff';c.fillRect(205,60,8,20);const before=c.getImageData(0,0,300,160).data;const count=Cleanup.cleanLensOccluders(canvas,[{x:75,y:80},{x:225,y:80}],150);const after=c.getImageData(0,0,300,160).data;return {count,arm:after[(80*300+75)*4+3],rim:after[(80*300+20)*4+3],highlight:after[(70*300+208)*4],lens:after[(80*300+95)*4+3],original:before[(80*300+95)*4+3]};});
+assert(result.count>100);assert(result.arm<180);assert.equal(result.rim,255);assert.equal(result.highlight,255);assert.equal(result.lens,result.original);console.log('PASS: interior occluder repaired; rim, lens alpha and bright reflection preserved',result);
+}finally{await browser.close();}})().catch(e=>{console.error(e);process.exitCode=1});

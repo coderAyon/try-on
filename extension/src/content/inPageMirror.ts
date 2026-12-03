@@ -2,14 +2,19 @@
  * In-Page Floating AR Mirror Widget for Lumen Anywhere
  * Local MediaPipe iris tracking aligns the product's lens centres to the eyes.
  * Native/Pico detection supplies an approximate fit while WASM initializes.
- * Product photos are 2D cutouts; front-facing photos give the best fit.
+ * Product contours generate separate optical meshes and fitted 3D temples.
+ * Reconstruction remains approximate when source geometry is ambiguous.
  */
 
 import { picoDetector } from './picoDetector';
 import { LandmarkTracker } from './landmarkTracker';
+import { prepareEyewear } from '../utils/prepareEyewear';
+import { productCutout } from '../utils/productCutout';
+import manifest from '../../manifest.json';
 
 export interface MirrorFramePayload {
   frame: string;
+  imageCandidates?: string[];
   title?: string;
   brand?: string;
   price?: number;
@@ -22,6 +27,7 @@ export interface EyewearGeometry {
   frontWidth: number;
   lensSpan: number;
   roll: number;
+  quality?: 'detected' | 'approximate';
 }
 
 class InPageMirror {
@@ -33,6 +39,12 @@ class InPageMirror {
   private canvasEl: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
   private stream: MediaStream | null = null;
+  private cameraStarting: Promise<void> | null = null;
+  private cameraGeneration = 0;
+  private cameraStatus: string | null = null;
+  private cameraFailed = false;
+  private remoteCamera = false;
+  private frameStatus: string | null = null;
   private frameGeom: EyewearGeometry | null = null;
 
   // Buffer for fast real-time eye-level and head tracking
@@ -71,6 +83,7 @@ class InPageMirror {
   private dragStartY: number = 0;
 
   private currentPayload: MirrorFramePayload | null = null;
+  private photoLoopTimer: number = 0;
 
   /**
    * Opens or updates the in-page floating mirror with the specified sunglasses frame
@@ -85,7 +98,29 @@ class InPageMirror {
 
     this.updateProductInfo();
     this.show();
-    this.landmarks.start();
+    // A tracker/extension reload failure must never block camera startup.
+    const viewport = this.container?.querySelector<HTMLElement>('#lumen-viewport-area');
+    this.landmarks.onResult = (tracker) => {
+      if (!this.remoteCamera || !this.container) return;
+      const badge = this.container.querySelector<HTMLElement>('#lumen-face-badge');
+      if (!badge) return;
+      if (tracker && tracker.detected) {
+        this.lastFaceSeen = performance.now();
+        const fitLabel = !tracker.eyeSpan || this.frameGeom?.quality === 'approximate'
+          ? 'Approximate fit' : 'Eyes tracked';
+        if (badge.textContent !== fitLabel) {
+          badge.textContent = fitLabel;
+          badge.style.background = 'rgba(16, 185, 129, 0.25)';
+          badge.style.color = '#34d399';
+        }
+      } else if (badge.textContent !== 'Searching Face…') {
+        badge.textContent = 'Searching Face…';
+        badge.style.background = 'rgba(245, 158, 11, 0.20)';
+        badge.style.color = '#f59e0b';
+      }
+    };
+    try { this.landmarks.start(viewport); }
+    catch (error) { console.warn('[Lumen Mirror] Tracker unavailable; refresh this shopping tab.', error); }
 
     if (this.isMinimized) {
       this.expand();
@@ -100,9 +135,11 @@ class InPageMirror {
 
     // 2. Load & isolate sunglasses image with reflection-stripping
     this.setStatus('Fitting frame…');
-    this.loadAndProcessFrame(payload.frame).catch((err) => {
+    const request = this.frameRequest + 1;
+    this.loadAndProcessFrame(payload.frame, payload.imageCandidates).catch((err) => {
+      if (request !== this.frameRequest || !this.container) return;
       console.warn('[Lumen Mirror] Frame processing failed:', err);
-      this.setStatus('Could not load this frame. Try another product image.');
+      this.setStatus(err instanceof Error ? err.message : 'Could not prepare this product image.');
     });
   }
 
@@ -111,7 +148,15 @@ class InPageMirror {
    */
   private createWidget() {
     const existing = document.getElementById('lumen-floating-mirror');
-    if (existing) existing.remove();
+    if (existing) {
+      existing.dispatchEvent(new Event('lumen-mirror-dispose'));
+      // Also release streams owned by an older extension version without this event.
+      existing.querySelectorAll('video').forEach(video => {
+        (video.srcObject as MediaStream | null)?.getTracks?.().forEach(track => track.stop());
+        video.srcObject = null;
+      });
+      existing.remove();
+    }
 
     const widget = document.createElement('div');
     widget.id = 'lumen-floating-mirror';
@@ -121,7 +166,7 @@ class InPageMirror {
       <div class="lumen-mirror-header" id="lumen-mirror-drag-handle">
         <div class="lumen-mirror-brand">
           <span class="lumen-mirror-logo">🕶️</span>
-          <span class="lumen-mirror-title">Lumen AR Mirror</span>
+          <span class="lumen-mirror-title" title="Composited 3D renderer — build ${manifest.version}">Lumen AR Mirror · ${manifest.version}</span>
           <span class="lumen-live-dot" id="lumen-face-status" title="Camera Active"></span>
           <span class="lumen-face-lock-badge" id="lumen-face-badge">Live AR Fit</span>
         </div>
@@ -150,6 +195,9 @@ class InPageMirror {
 
       <!-- Interactive Controls Toolbar -->
       <div class="lumen-mirror-controls">
+        <button class="lumen-ctrl-btn" id="lumen-btn-camera" title="Start or retry camera">Camera</button>
+        <button class="lumen-ctrl-btn" id="lumen-btn-photo" title="Try on using a face photo">Photo</button>
+        <input type="file" id="lumen-face-photo-input" accept="image/*" style="display:none" />
         <div class="lumen-ctrl-group">
           <span class="lumen-ctrl-label">Size:</span>
           <button class="lumen-ctrl-btn" id="lumen-btn-scale-down" title="Scale smaller">-</button>
@@ -179,6 +227,7 @@ class InPageMirror {
 
     document.body.appendChild(widget);
     this.container = widget;
+    widget.addEventListener('lumen-mirror-dispose', () => this.close(), { once: true });
 
     this.videoEl = widget.querySelector<HTMLVideoElement>('#lumen-mirror-video');
     this.canvasEl = widget.querySelector<HTMLCanvasElement>('#lumen-mirror-canvas');
@@ -199,6 +248,19 @@ class InPageMirror {
    */
   private attachEvents() {
     if (!this.container || !this.canvasEl) return;
+    this.container.querySelector('#lumen-btn-camera')?.addEventListener('click', () => {
+      if (!this.isRunning) void this.startCamera();
+    });
+
+    const photoInput = this.container.querySelector<HTMLInputElement>('#lumen-face-photo-input');
+    this.container.querySelector('#lumen-btn-photo')?.addEventListener('click', () => {
+      photoInput?.click();
+    });
+    photoInput?.addEventListener('change', () => {
+      const file = photoInput.files?.[0];
+      photoInput.value = '';
+      if (file) void this.useFacePhoto(file);
+    });
 
     // Close button
     const closeBtn = this.container.querySelector('#lumen-btn-close');
@@ -261,6 +323,7 @@ class InPageMirror {
       // Follow cursor directly
       this.userOffsetX += dx;
       this.userOffsetY += dy;
+      this.syncCalibration();
     });
 
     window.addEventListener('mouseup', () => {
@@ -345,10 +408,28 @@ class InPageMirror {
    * Status overlay helper
    */
   private setStatus(msg: string | null) {
+    this.frameStatus = msg;
+    this.renderStatus();
+  }
+
+  private setCameraStatus(msg: string | null) {
+    this.cameraStatus = msg;
+    const badge=this.container?.querySelector('#lumen-face-badge');
+    if(badge)badge.textContent=msg?'Camera offline':'Finding face';
+    const dot=this.container?.querySelector<HTMLElement>('#lumen-face-status');
+    if(dot){dot.style.background=msg?'#94a3b8':'#10b981';dot.style.boxShadow=msg?'none':'';dot.title=msg?'Camera not active':'Camera active';}
+    this.renderStatus();
+  }
+
+  private renderStatus() {
     if (!this.container) return;
+    const msg = this.cameraStatus || this.frameStatus;
     const statusEl = this.container.querySelector<HTMLElement>('#lumen-mirror-status');
     const textEl = this.container.querySelector<HTMLElement>('.lumen-status-text');
     if (!statusEl || !textEl) return;
+    const spinner=statusEl.querySelector<HTMLElement>('.lumen-status-spinner');
+    if(spinner)spinner.style.display=this.cameraFailed?'none':'';
+    statusEl.classList.toggle('lumen-status-toast', !this.cameraStatus && !!this.frameStatus);
 
     if (msg) {
       textEl.textContent = msg;
@@ -361,37 +442,289 @@ class InPageMirror {
   /**
    * Starts user webcam video stream
    */
-  private async startCamera() {
-    this.setStatus('Requesting Camera Access…');
+  private startCamera(): Promise<void> {
+    if (this.cameraStarting) return this.cameraStarting;
+    if (this.isRunning && (this.remoteCamera || this.stream?.getVideoTracks().some(track => track.readyState === 'live'))) return Promise.resolve();
+    const generation = this.cameraGeneration;
+    const pending = this.acquireCamera(generation);
+    this.cameraStarting = pending;
+    const clearPending = () => { if (this.cameraStarting === pending) this.cameraStarting = null; };
+    void pending.then(clearPending, clearPending);
+    return pending;
+  }
+
+  private async acquireCamera(generation: number) {
+    this.stopPhotoLoop();
+    this.cameraFailed = false;
+    this.landmarks.onCameraEnded = () => this.handleCameraEnded();
+    this.setCameraStatus('Allow camera access in the browser prompt…');
+    let pageError: any = null;
     try {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        this.setStatus('Camera API not available');
+      await this.acquirePageCamera(generation);
+      return;
+    } catch (error: any) {
+      pageError = error;
+      // A site may deny or outright block camera access. The extension-owned
+      // tracker document is not bound by the shop's camera permission, so retry
+      // there before showing a failure.
+      if (generation !== this.cameraGeneration || !this.container) return;
+      if (error?.name === 'NotFoundError') {
+        this.failCamera(error, error);
         return;
       }
+    }
+    if (['NotReadableError', 'AbortError'].includes(pageError?.name)) {
+      // Allow Windows Media Foundation to release any device handle from the failed page attempt
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    if (generation !== this.cameraGeneration || !this.container) return;
+    try {
+      await this.acquireExtensionCamera(generation);
+    } catch (extensionError: any) {
+      if (generation !== this.cameraGeneration) return;
+      this.failCamera(pageError, extensionError);
+    }
+  }
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-        },
-        audio: false,
-      });
+  private stopPhotoLoop() {
+    if (this.photoLoopTimer) {
+      window.clearInterval(this.photoLoopTimer);
+      this.photoLoopTimer = 0;
+    }
+  }
 
+  private async useFacePhoto(file: File) {
+    this.cameraGeneration++;
+    this.cameraStarting = null;
+    this.stopPhotoLoop();
+    this.remoteCamera = false;
+    this.landmarks.stopCamera();
+    this.landmarks.setVisible(false);
+    this.stream?.getTracks().forEach(track => track.stop());
+    this.stream = null;
+    this.hasFittedOnce = false;
+
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      if (!this.container || !this.videoEl) return;
+
+      const w = 640, h = 480;
+      const surface = document.createElement('canvas');
+      surface.width = w;
+      surface.height = h;
+      const sctx = surface.getContext('2d');
+      if (!sctx) return;
+
+      const drawMirroredSource = () => {
+        sctx.fillStyle = '#0f172a';
+        sctx.fillRect(0, 0, w, h);
+        const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        // Mirror once here so the mirror loop displays the photo unflipped.
+        sctx.save();
+        sctx.translate(w, 0);
+        sctx.scale(-1, 1);
+        sctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        sctx.restore();
+      };
+      drawMirroredSource();
+      const stream = surface.captureStream(12);
+      this.photoLoopTimer = window.setInterval(drawMirroredSource, 120);
       this.stream = stream;
-      if (this.videoEl) {
-        this.videoEl.srcObject = stream;
-        await this.videoEl.play();
-        this.syncCanvasDimensions();
-      }
-
-      this.setStatus(null);
+      this.videoEl.muted = true;
+      this.videoEl.srcObject = stream;
+      await this.videoEl.play();
+      this.syncCanvasDimensions();
+      this.cameraFailed = false;
+      this.setCameraStatus(null);
       this.isRunning = true;
       this.startRenderLoop();
-    } catch (err: any) {
-      console.error('[Lumen Mirror] Camera error:', err);
-      this.setStatus('Camera blocked. Please allow camera permission.');
+    } catch (err) {
+      this.stopPhotoLoop();
+      this.setCameraStatus('Could not load that face photo. Choose a clear portrait image.');
+      console.warn('[Lumen Mirror] Face photo error:', err);
+    } finally {
+      URL.revokeObjectURL(url);
     }
+  }
+
+  /**
+   * Camera inside the page origin: lowest latency, but bound to the shop's
+   * camera permission and Permissions-Policy.
+   */
+  private async acquirePageCamera(generation: number) {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      throw new DOMException('Camera API is not available on this page.', 'SecurityError');
+    }
+
+    this.stream?.getTracks().forEach(track => track.stop());
+    this.stream = null;
+    const preferred = {
+      video: {
+        facingMode: 'user',
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+      },
+      audio: false,
+    };
+    let acquired: MediaStream | null = null;
+    try {
+      acquired = await navigator.mediaDevices.getUserMedia(preferred);
+    } catch (error: any) {
+      if (!['NotReadableError', 'AbortError', 'OverconstrainedError'].includes(error?.name)) throw error;
+      this.setCameraStatus('Reconnecting camera…');
+      await new Promise(resolve => setTimeout(resolve, 450));
+      if (generation !== this.cameraGeneration || !this.videoEl) return;
+      try {
+        acquired = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      } catch (retryError: any) {
+        if (!['NotReadableError','AbortError','OverconstrainedError'].includes(retryError?.name)) throw retryError;
+        const cameras=(await navigator.mediaDevices.enumerateDevices()).filter(device=>device.kind==='videoinput');
+        let lastError=retryError;
+        for(const camera of cameras){
+          if(generation!==this.cameraGeneration||!this.videoEl)return;
+          try {
+            acquired=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:camera.deviceId}},audio:false});
+            break;
+          } catch(deviceError){lastError=deviceError;}
+        }
+        if(!acquired)throw lastError;
+      }
+    }
+    const stream = acquired;
+
+    if (generation !== this.cameraGeneration || !this.videoEl) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    if (this.remoteCamera) {
+      this.remoteCamera = false;
+      this.landmarks.stopCamera();
+      this.landmarks.setVisible(false);
+    }
+    this.stream = stream;
+    const video = this.videoEl;
+    video.muted = true;
+    video.srcObject = stream;
+    try {
+      await video.play();
+    } catch (error) {
+      // A permission grant can succeed even if playback setup fails. Release
+      // that newly opened device before trying the extension-owned fallback;
+      // otherwise the fallback may collide with our own still-live stream.
+      stream.getTracks().forEach(track => track.stop());
+      if (video.srcObject === stream) video.srcObject = null;
+      if (this.stream === stream) this.stream = null;
+      throw error;
+    }
+    if (generation !== this.cameraGeneration || video !== this.videoEl) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    this.syncCanvasDimensions();
+
+    this.setCameraStatus(null);
+    this.isRunning = true;
+    this.startRenderLoop();
+    stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      if (this.stream !== stream || generation !== this.cameraGeneration) return;
+      this.isRunning = false;
+      this.stream = null;
+      this.setCameraStatus('Camera disconnected. Reconnect it and click Camera.');
+    }, { once: true });
+  }
+
+  /**
+   * Camera inside the extension's own document. The tracker iframe renders the
+   * video and the 3D glasses, so the shopper's site never needs camera access.
+   */
+  private async acquireExtensionCamera(generation: number) {
+    this.setCameraStatus('Connecting Lumen camera… Allow the camera prompt for Lumen.');
+    // Chrome can suppress permission prompts from a fully transparent iframe.
+    // The status layer stays above it while the extension page requests access.
+    this.landmarks.setVisible(true);
+    const info = await this.landmarks.startCamera();
+    if (generation !== this.cameraGeneration || !this.container) {
+      this.landmarks.stopCamera();
+      return;
+    }
+    this.stream?.getTracks().forEach(track => track.stop());
+    this.stream = null;
+    this.remoteCamera = true;
+    this.cameraFailed = false;
+    this.isRunning = true;
+    this.applyRemoteDimensions(info.width || 640, info.height || 480);
+    this.landmarks.setVisible(true);
+    this.setCameraStatus(null);
+    const badge = this.container.querySelector<HTMLElement>('#lumen-face-badge');
+    if (badge) {
+      badge.textContent = 'Live AR Fit';
+      badge.style.background = 'rgba(16, 185, 129, 0.25)';
+      badge.style.color = '#34d399';
+    }
+  }
+
+  private applyRemoteDimensions(width: number, height: number) {
+    if (this.canvasEl) {
+      this.canvasEl.width = width;
+      this.canvasEl.height = height;
+    }
+    const vp = this.container?.querySelector<HTMLElement>('#lumen-viewport-area');
+    if (vp) {
+      vp.style.height = 'auto';
+      vp.style.aspectRatio = `${width} / ${height}`;
+    }
+    this.landmarks.resize(width, height);
+    if (!this.hasInitializedPose) {
+      this.smoothX = width * 0.5;
+      this.smoothY = height * 0.40;
+      this.smoothWidth = width * 0.42;
+      this.smoothHeight = height * 0.18;
+      this.smoothRoll = 0;
+      this.hasInitializedPose = true;
+    }
+  }
+
+  private handleCameraEnded() {
+    if (!this.remoteCamera) return;
+    this.remoteCamera = false;
+    this.isRunning = false;
+    this.landmarks.setVisible(false);
+    this.setCameraStatus('Camera disconnected. Click Camera to reconnect.');
+  }
+
+  private failCamera(pageError: any, extensionError: any) {
+    const stream = this.stream;
+    this.stream = null;
+    stream?.getTracks().forEach(track => track.stop());
+    if (this.videoEl?.srcObject === stream) this.videoEl.srcObject = null;
+    this.isRunning = false;
+    this.cameraFailed = true;
+    this.remoteCamera = false;
+    // Also cancel the extension-owned capture. It may still be opening after
+    // a timeout or a late permission response; leaving it alive makes the next
+    // retry collide with the device it already acquired.
+    this.landmarks.stopCamera();
+    this.landmarks.setVisible(false);
+    console.error('[Lumen Mirror] Camera error:', pageError, extensionError);
+    const messages: Record<string, string> = {
+      NotAllowedError: 'Camera permission is blocked. Allow Camera for Lumen in the browser prompt, then click Camera.',
+      SecurityError: 'This page blocks camera access. Open the product in a new tab, then click Camera.',
+      NotFoundError: 'No camera found. Connect a webcam, then click Camera.',
+      NotReadableError: 'The browser could not start this camera. Close other apps using it, then click Camera.',
+      AbortError: 'Camera startup was interrupted. Click Camera to retry.',
+    };
+    const known = (error: any) => !!error && ['NotAllowedError', 'SecurityError', 'NotFoundError', 'NotReadableError', 'AbortError', 'NotSupportedError'].includes(error.name);
+    const active = known(extensionError) ? extensionError : (known(pageError) ? pageError : extensionError || pageError);
+    const details = [
+      pageError && `page ${pageError.name || 'Error'}: ${pageError.message || pageError}`,
+      extensionError && `Lumen ${extensionError.name || 'Error'}: ${extensionError.message || extensionError}`,
+    ].filter(Boolean).join(' | ');
+    this.setCameraStatus((messages[active?.name] || 'Camera could not start. Check the webcam connection and click Camera.') + (details ? ` (${details})` : ''));
   }
 
   /**
@@ -410,6 +743,7 @@ class InPageMirror {
       vp.style.height = 'auto';
       vp.style.aspectRatio = `${w} / ${h}`;
     }
+    this.landmarks.resize(w, h);
 
     // Centered webcam resting pose
     if (!this.hasInitializedPose) {
@@ -425,342 +759,85 @@ class InPageMirror {
   /**
    * Loads image via background data URL proxy or direct image with fallback
    */
-  private async loadAndProcessFrame(srcUrl: string) {
+  private async loadAndProcessFrame(srcUrl: string, alternatives: string[] = []) {
     const request = ++this.frameRequest;
+    this.landmarks.clearModel();
     this.cutoutCanvas = null;
     this.fallbackImage = null;
     this.frameGeom = null;
-    if (typeof Image === 'undefined') {
-      this.setStatus(null);
-      return;
+    let lastError: unknown;
+    let image: HTMLImageElement | null = null;
+    if (srcUrl.endsWith('.glb') || srcUrl.includes('validation-frame')) {
+      throw new Error('Select a product image. GLB validation is available only in the engineering test.');
     }
-
-    let resolvedUrl = srcUrl;
-
-    // Fetch via background service worker to completely bypass CORS
-    try {
-      const resp = await new Promise<any>((resolve) => {
-        try {
-          if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
-            chrome.runtime.sendMessage(
-              { type: 'FETCH_IMAGE_DATA_URL', payload: { url: srcUrl } },
-              (res) => {
-                if (chrome.runtime?.lastError) resolve(null);
-                else resolve(res);
-              }
-            );
-          } else {
-            resolve(null);
+    const candidates = Array.from(new Set([srcUrl, ...alternatives.filter(url => typeof url === 'string')])).slice(0, 6);
+    for (const candidate of candidates) {
+      try {
+        let resolved = candidate;
+        if (/^data:image\//i.test(candidate)) {
+          if (candidate.length > 22_000_000) throw new Error('This embedded image is too large. Choose a smaller product image.');
+        } else if (!candidate.startsWith('blob:') && typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.runtime?.sendMessage) {
+          const response = await new Promise<any>((resolve) => {
+            const timer = setTimeout(() => resolve(null), 12000);
+            chrome.runtime.sendMessage({ type: 'FETCH_IMAGE_DATA_URL', payload: { url: candidate } }, (reply) => {
+              clearTimeout(timer);
+              resolve(chrome.runtime?.lastError ? null : reply);
+            });
+          });
+          if (response) {
+            if (!response.success || !response.dataUrl) throw new Error(response.error || 'The product image could not be fetched.');
+            resolved = response.dataUrl;
           }
-        } catch {
-          resolve(null);
+          // If response is null (e.g. extension context invalidated), fall back to direct image load
         }
-      });
-      if (resp && resp.dataUrl) {
-        resolvedUrl = resp.dataUrl;
+        if (request !== this.frameRequest) return;
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => { img.src = ''; reject(new Error('Image loading timed out')); }, 12000);
+          img.onload = () => { clearTimeout(timer); resolve(); };
+          img.onerror = () => { clearTimeout(timer); reject(new Error('Image unavailable')); };
+          img.src = resolved;
+        });
+        if (request !== this.frameRequest) return;
+        if (!img.naturalWidth || !img.naturalHeight) throw new Error('The selected image has no readable pixels.');
+        if (img.naturalWidth * img.naturalHeight > 24_000_000) throw new Error('This image is too large to process locally. Choose a smaller product image.');
+        image = img;
+        break;
+      } catch (error) {
+        if (request !== this.frameRequest) return;
+        lastError = error;
       }
-    } catch {}
-
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => {
-        reject(new Error('Could not load the selected frame image'));
-      };
-      img.src = resolvedUrl;
-    });
-
-    if (request !== this.frameRequest) return;
-
-    try {
-      this.cutoutCanvas = this.removeBackground(img);
-      this.fallbackImage = null;
-      this.frameGeom = this.analyzeEyewearGeometry(this.cutoutCanvas);
-    } catch (err) {
-      console.warn('[Lumen Mirror] Background removal error, using raw image:', err);
-      this.setStatus('Unable to process this image. Choose a front-facing product photo.');
-      this.frameGeom = null;
-      return;
     }
-
+    if (!image) throw lastError || new Error('No usable product image');
+    const prepared = this.prepareFrame(image);
+    this.frameGeom = prepared.geometry;
+    this.cutoutCanvas = prepared.canvas;
+    this.setStatus('Preparing frame on this device… This can take up to a minute.');
+    // Retry URLs only for acquisition failures. A reconstruction failure must
+    // not trigger expensive inference again on every thumbnail of the product.
+    const loaded = await this.landmarks.setImageModel(prepared.canvas, prepared.geometry, this.currentPayload?.title);
+    if (request !== this.frameRequest) return;
+    if (!loaded.success) {
+      throw new Error(`3D frame could not load: ${loaded.error || 'unknown tracker error'}. Reopen the mirror to retry.`);
+    }
+    const badge = this.container?.querySelector<HTMLElement>('#lumen-face-badge');
+    if (badge) {
+      const engine = loaded.processing || 'processing-status-unavailable';
+      const perspective = prepared.geometry.perspective || 'not-rectified';
+      badge.title = `Source: ${image.naturalWidth} × ${image.naturalHeight}; frame prep: ${engine}; source perspective: ${perspective}; fit quality: ${prepared.geometry.quality || 'approximate'}. AI segmentation refines visible lens boundaries; it cannot recover hidden 3D geometry from one photo.`;
+    }
     this.setStatus(null);
   }
 
-  /**
-   * Client-side background removal & transparent frame generator
-   * Multi-seed BFS flood-fill that handles both white and dark backgrounds,
-   * automatically strips tabletop specular reflections, and trims temple arms.
-   */
-  private removeBackground(image: HTMLImageElement): HTMLCanvasElement {
-    const canvas = document.createElement('canvas');
-    const width = image.naturalWidth || image.width || 400;
-    const height = image.naturalHeight || image.height || 200;
-    canvas.width = width;
-    canvas.height = height;
-
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Could not create frame canvas');
-
-    ctx.drawImage(image, 0, 0);
-
-    let imgData: ImageData;
-    try {
-      imgData = ctx.getImageData(0, 0, width, height);
-    } catch {
-      throw new Error('Product image cannot be read for background removal');
-    }
-
-    const data = imgData.data;
-
-    // Check if the image is already a transparent PNG (> 3% transparent pixels)
-    let transparentCount = 0;
-    for (let i = 3; i < data.length; i += 4) {
-      if (data[i] < 200) transparentCount++;
-    }
-    const isAlreadyIsolated = transparentCount > (width * height * 0.03);
-
-    if (!isAlreadyIsolated) {
-      // 1. Multi-seed border sampling around perimeter
-      const sampleIndices: [number, number][] = [
-        [1, 1],
-        [width - 2, 1],
-        [1, height - 2],
-        [width - 2, height - 2],
-        [Math.floor(width / 2), 1],
-        [Math.floor(width / 2), height - 2],
-        [1, Math.floor(height / 2)],
-        [width - 2, Math.floor(height / 2)],
-        [Math.floor(width * 0.25), 1],
-        [Math.floor(width * 0.75), 1],
-        [Math.floor(width * 0.25), height - 2],
-        [Math.floor(width * 0.75), height - 2],
-      ];
-
-      const seeds: { r: number; g: number; b: number }[] = [];
-      for (const [x, y] of sampleIndices) {
-        if (x >= 0 && x < width && y >= 0 && y < height) {
-          const idx = (y * width + x) * 4;
-          seeds.push({ r: data[idx], g: data[idx + 1], b: data[idx + 2] });
-        }
-      }
-
-      // Pixel matches background if close to any seed or near-white
-      const isBgPixel = (r: number, g: number, b: number) => {
-        if (r > 238 && g > 238 && b > 238) return true;
-        for (const s of seeds) {
-          const dr = r - s.r;
-          const dg = g - s.g;
-          const db = b - s.b;
-          if ((dr * dr + dg * dg + db * db) < 3200) return true;
-        }
-        return false;
-      };
-
-      // 2. BFS Flood-fill starting at all image borders
-      const visited = new Uint8Array(width * height);
-      const queue = new Int32Array(width * height);
-      let qHead = 0, qTail = 0;
-
-      for (let x = 0; x < width; x++) {
-        const topIdx = x * 4;
-        if (isBgPixel(data[topIdx], data[topIdx + 1], data[topIdx + 2])) {
-          visited[x] = 1;
-          queue[qTail++] = x;
-        }
-        const bot = (height - 1) * width + x;
-        const botIdx = bot * 4;
-        if (isBgPixel(data[botIdx], data[botIdx + 1], data[botIdx + 2])) {
-          visited[bot] = 1;
-          queue[qTail++] = bot;
-        }
-      }
-      for (let y = 0; y < height; y++) {
-        const left = y * width;
-        if (!visited[left]) {
-          const lIdx = left * 4;
-          if (isBgPixel(data[lIdx], data[lIdx + 1], data[lIdx + 2])) {
-            visited[left] = 1;
-            queue[qTail++] = left;
-          }
-        }
-        const right = y * width + width - 1;
-        if (!visited[right]) {
-          const rIdx = right * 4;
-          if (isBgPixel(data[rIdx], data[rIdx + 1], data[rIdx + 2])) {
-            visited[right] = 1;
-            queue[qTail++] = right;
-          }
-        }
-      }
-
-      while (qHead < qTail) {
-        const pos = queue[qHead++];
-        const px = pos % width;
-        const py = (pos / width) | 0;
-
-        const n1 = px > 0 ? pos - 1 : -1;
-        const n2 = px < width - 1 ? pos + 1 : -1;
-        const n3 = py > 0 ? pos - width : -1;
-        const n4 = py < height - 1 ? pos + width : -1;
-
-        for (const n of [n1, n2, n3, n4]) {
-          if (n >= 0 && !visited[n]) {
-            const nIdx = n * 4;
-            if (isBgPixel(data[nIdx], data[nIdx + 1], data[nIdx + 2])) {
-              visited[n] = 1;
-              queue[qTail++] = n;
-            }
-          }
-        }
-      }
-
-      for (let i = 0; i < visited.length; i++) {
-        if (visited[i]) {
-          data[i * 4 + 3] = 0;
-        }
-      }
-    }
-
-    // 3. Find bounding box of remaining frame pixels
-    let minX = width, minY = height, maxX = 0, maxY = 0;
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        if (data[(y * width + x) * 4 + 3] > 25) {
-          minX = Math.min(minX, x);
-          minY = Math.min(minY, y);
-          maxX = Math.max(maxX, x);
-          maxY = Math.max(maxY, y);
-        }
-      }
-    }
-
-    if (maxX <= minX || maxY <= minY) {
-      return canvas;
-    }
-
-    const frameW = maxX - minX + 1;
-
-    // 4. Locate Front Frame Top and Bottom to completely strip Table Reflections
-    const rowDensity = new Int32Array(height);
-    let maxDensity = 0;
-    for (let y = minY; y <= maxY; y++) {
-      let count = 0;
-      for (let x = minX; x <= maxX; x++) {
-        if (data[(y * width + x) * 4 + 3] > 25) count++;
-      }
-      rowDensity[y] = count;
-      if (count > maxDensity) maxDensity = count;
-    }
-
-    // Stop at the first gap under the actual front. Searching from the image's
-    // bottom instead mistakes a tabletop reflection for the lower lens rims.
-    let mainRow = minY;
-    for (let y = minY; y <= maxY; y++) {
-      if (rowDensity[y] >= maxDensity * 0.55) { mainRow = y; break; }
-    }
-    let gap = 0;
-    for (let y = mainRow + Math.round(frameW * 0.12); y <= maxY; y++) {
-      gap = rowDensity[y] < maxDensity * 0.16 ? gap + 1 : 0;
-      if (gap >= Math.max(2, Math.round(frameW * 0.008))) {
-        maxY = y - gap;
-        break;
-      }
-    }
-
-    let frontTopY = minY;
-    for (let y = minY; y <= maxY; y++) {
-      if (rowDensity[y] >= Math.max(8, maxDensity * 0.18)) {
-        frontTopY = y;
-        break;
-      }
-    }
-
-    // Identify bottom rim of both lenses (ignoring specular reflections below)
-    let leftLensBotY = frontTopY;
-    let rightLensBotY = frontTopY;
-
-    for (let x = Math.round(minX + frameW * 0.20); x <= Math.round(minX + frameW * 0.42); x++) {
-      for (let y = maxY; y >= frontTopY; y--) {
-        if (data[(y * width + x) * 4 + 3] > 35) {
-          leftLensBotY = Math.max(leftLensBotY, y);
-          break;
-        }
-      }
-    }
-    for (let x = Math.round(minX + frameW * 0.58); x <= Math.round(minX + frameW * 0.80); x++) {
-      for (let y = maxY; y >= frontTopY; y--) {
-        if (data[(y * width + x) * 4 + 3] > 35) {
-          rightLensBotY = Math.max(rightLensBotY, y);
-          break;
-        }
-      }
-    }
-
-    const estimatedLensBot = Math.max(leftLensBotY, rightLensBotY);
-    const maxLensH = Math.round(frameW * 0.50);
-    const cutBottomY = Math.min(maxY, Math.min(frontTopY + maxLensH, estimatedLensBot + 3));
-
-    // Clear all tabletop reflection pixels below the bottom rim
-    for (let y = cutBottomY; y <= height - 1; y++) {
-      for (let x = 0; x < width; x++) {
-        data[(y * width + x) * 4 + 3] = 0;
-      }
-    }
-
-    // 5. Trim Temple Arms extending downwards/backwards on outer flanks
-    const templeOuterLeft = minX + frameW * 0.09;
-    const templeOuterRight = maxX - frameW * 0.09;
-    const templeCutY = Math.max(frontTopY + 10, estimatedLensBot - 4);
-
-    for (let y = templeCutY; y <= cutBottomY; y++) {
-      for (let x = minX; x < templeOuterLeft; x++) {
-        data[(y * width + x) * 4 + 3] = 0;
-      }
-      for (let x = Math.round(templeOuterRight); x <= maxX; x++) {
-        data[(y * width + x) * 4 + 3] = 0;
-      }
-    }
-
-    ctx.putImageData(imgData, 0, 0);
-
-    // Recompute clean crop boundaries
-    let cropMinX = width, cropMinY = height, cropMaxX = 0, cropMaxY = 0;
-    let cleanCount = 0;
-    for (let y = frontTopY; y < cutBottomY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        if (data[(y * width + x) * 4 + 3] > 25) {
-          cropMinX = Math.min(cropMinX, x);
-          cropMinY = Math.min(cropMinY, y);
-          cropMaxX = Math.max(cropMaxX, x);
-          cropMaxY = Math.max(cropMaxY, y);
-          cleanCount++;
-        }
-      }
-    }
-
-    if (cleanCount > 30 && cropMaxX > cropMinX && cropMaxY > cropMinY) {
-      const cropW = cropMaxX - cropMinX + 1;
-      const cropH = cropMaxY - cropMinY + 1;
-      const croppedCanvas = document.createElement('canvas');
-      croppedCanvas.width = cropW;
-      croppedCanvas.height = cropH;
-      const cropCtx = croppedCanvas.getContext('2d');
-      if (cropCtx) {
-        cropCtx.drawImage(canvas, cropMinX, cropMinY, cropW, cropH, 0, 0, cropW, cropH);
-        return croppedCanvas;
-      }
-    }
-
-    return canvas;
+  private prepareFrame(image: HTMLImageElement | HTMLCanvasElement) {
+    return prepareEyewear(image);
   }
 
-  /**
-   * Local Project Optical Eyewear Geometry Calculation:
-   * Accurately extracts bridge coordinates, pupil eyeline, and lens span
-   * matching customFrameProcessor.ts from the local project.
-   */
+  private removeBackground(image: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
+    return productCutout(image);
+  }
+
   private analyzeEyewearGeometry(canvas: HTMLCanvasElement): EyewearGeometry {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const width = canvas.width;
@@ -931,6 +1008,13 @@ class InPageMirror {
       if (!this.ctx || !this.videoEl || !this.canvasEl) return;
       if (this.videoEl.readyState < 2) return;
 
+      // Camera drivers can change dimensions after startup or device rotation.
+      // Keep the camera composite and tracker in the same pixel coordinate space.
+      if (this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0 &&
+          (this.canvasEl.width !== this.videoEl.videoWidth || this.canvasEl.height !== this.videoEl.videoHeight)) {
+        this.syncCanvasDimensions();
+      }
+
       const cw = this.canvasEl.width;
       const ch = this.canvasEl.height;
 
@@ -938,7 +1022,9 @@ class InPageMirror {
       this.ctx.save();
       this.ctx.translate(cw, 0);
       this.ctx.scale(-1, 1);
-      this.ctx.drawImage(this.videoEl, 0, 0, cw, ch);
+      const cover = Math.max(cw / this.videoEl.videoWidth, ch / this.videoEl.videoHeight);
+      const vw = this.videoEl.videoWidth * cover, vh = this.videoEl.videoHeight * cover;
+      this.ctx.drawImage(this.videoEl, (cw - vw) / 2, (ch - vh) / 2, vw, vh);
       this.ctx.restore();
 
       // 2. Real-Time Face & Eye Landmark Alignment via Dual Engine
@@ -947,8 +1033,10 @@ class InPageMirror {
 
       if (tracker && tracker.detected) {
         this.lastFaceSeen = performance.now();
-        if (badge && badge.textContent !== 'Face Locked') {
-          badge.textContent = 'Face Locked';
+        const fitLabel = !tracker.eyeSpan || this.frameGeom?.quality === 'approximate'
+          ? 'Approximate fit' : 'Eyes tracked';
+        if (badge && badge.textContent !== fitLabel) {
+          badge.textContent = fitLabel;
           (badge as HTMLElement).style.background = 'rgba(16, 185, 129, 0.25)';
           (badge as HTMLElement).style.color = '#34d399';
         }
@@ -984,41 +1072,13 @@ class InPageMirror {
         }
       }
 
-      // 4. Render Sunglasses Frame onto Face
-      const frameSource = this.cutoutCanvas || this.fallbackImage;
-      if (frameSource && this.hasFittedOnce) {
-        const aspect = (frameSource.height || 180) / (frameSource.width || 400);
-        this.smoothHeight = this.smoothWidth * aspect;
-
-        this.ctx.save();
-        this.ctx.translate(this.smoothX, this.smoothY);
-        this.ctx.rotate(this.smoothRoll - (this.frameGeom ? this.frameGeom.roll : 0));
-
-        // Realistic depth shadow under the frame on the nasal saddle and cheeks
-        this.ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-        this.ctx.shadowBlur = 14;
-        this.ctx.shadowOffsetY = 4;
-
-        // Optical landmark alignment matching local project calculation (customFrameProcessor.ts):
-        // Bridge center aligns with user's nasal saddle, optical pupil line aligns with user's eye level
-        const srcW = frameSource.width || 400;
-        const srcH = frameSource.height || 180;
-        const normBridgeX = this.frameGeom ? this.frameGeom.bridge.x / srcW : 0.50;
-        const normPupilY = this.frameGeom ? this.frameGeom.opticalPupilY / srcH : 0.42;
-
-        const drawX = -normBridgeX * this.smoothWidth;
-        const drawY = -normPupilY * this.smoothHeight;
-
-        this.ctx.drawImage(
-          frameSource,
-          drawX,
-          drawY,
-          this.smoothWidth,
-          this.smoothHeight
-        );
-
-
-        this.ctx.restore();
+      // Composite actual WebGL meshes, never the source photograph.
+      const overlay = this.landmarks.overlayBitmap;
+      // A transferred bitmap from the previous camera orientation can still be
+      // in flight. Wait for the matching one instead of distorting it for a frame.
+      if (overlay && Math.abs(overlay.width / overlay.height - cw / ch) < 0.005) {
+        this.ctx.save(); this.ctx.translate(cw, 0); this.ctx.scale(-1, 1);
+        this.ctx.drawImage(overlay, 0, 0, cw, ch); this.ctx.restore();
       }
     };
 
@@ -1032,6 +1092,7 @@ class InPageMirror {
     this.userScale = Math.max(0.6, Math.min(1.6, this.userScale + delta));
     const valEl = this.container?.querySelector('#lumen-val-scale');
     if (valEl) valEl.textContent = `${Math.round(this.userScale * 100)}%`;
+    this.syncCalibration();
   }
 
   /**
@@ -1039,6 +1100,7 @@ class InPageMirror {
    */
   private adjustOffsetY(delta: number) {
     this.userOffsetY += delta;
+    this.syncCalibration();
   }
 
   /**
@@ -1051,13 +1113,24 @@ class InPageMirror {
     this.hasFittedOnce = false;
     const valEl = this.container?.querySelector('#lumen-val-scale');
     if (valEl) valEl.textContent = '100%';
+    this.syncCalibration();
+  }
+
+  private syncCalibration() {
+    this.landmarks.setCalibration({
+      scale: this.userScale,
+      horizontalOffsetMm: -this.userOffsetX * 0.25,
+      verticalOffsetMm: -this.userOffsetY * 0.25,
+      depthOffsetMm: 0,
+      ipdOffsetMm: 0,
+    });
   }
 
   /**
    * Captures a high-resolution snapshot and initiates immediate download
    */
   private takeSnapshot() {
-    if (!this.canvasEl || !this.container) return;
+    if (!this.container) return;
 
     const flash = this.container.querySelector<HTMLElement>('#lumen-mirror-flash');
     if (flash) {
@@ -1065,7 +1138,44 @@ class InPageMirror {
       setTimeout(() => flash.classList.remove('lumen-flashing'), 220);
     }
 
-    const dataUrl = this.canvasEl.toDataURL('image/png');
+    if (this.remoteCamera) {
+      this.landmarks.requestSnapshot()
+        .then(url => this.triggerDownload(url))
+        .catch(() => this.setStatus('Snapshot unavailable. Try again.'));
+      return;
+    }
+
+    if (!this.canvasEl) return;
+
+    const saveSnapshot = (overlayUrl?: string) => {
+      const output = document.createElement('canvas');
+      output.width = this.canvasEl!.width;
+      output.height = this.canvasEl!.height;
+      const ctx = output.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(this.canvasEl!, 0, 0);
+        if (overlayUrl) {
+          const img = new Image();
+          img.onload = () => {
+            ctx.save();
+            ctx.translate(output.width, 0);
+            ctx.scale(-1, 1);
+            ctx.drawImage(img, 0, 0, output.width, output.height);
+            ctx.restore();
+            this.triggerDownload(output.toDataURL('image/png'));
+          };
+          img.src = overlayUrl;
+          return;
+        }
+      }
+      this.triggerDownload(output.toDataURL('image/png'));
+    };
+
+    // Camera canvas already contains the overlay exactly once.
+    saveSnapshot();
+  }
+
+  private triggerDownload(dataUrl: string) {
     const a = document.createElement('a');
     const frameName = (this.currentPayload?.title || 'sunglasses')
       .toLowerCase()
@@ -1106,6 +1216,16 @@ class InPageMirror {
    * Completely closes the mirror and cleanly stops the camera hardware
    */
   public close() {
+    this.cameraGeneration++;
+    this.cameraStarting = null;
+    this.stopPhotoLoop();
+    this.cameraStatus = null;
+    this.frameStatus = null;
+    this.remoteCamera = false;
+    this.landmarks.onCameraEnded = null;
+    this.landmarks.onResult = null;
+    this.landmarks.stopCamera();
+    this.landmarks.setVisible(false);
     this.landmarks.close();
     this.frameRequest++;
     this.hasFittedOnce = false;

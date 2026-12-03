@@ -896,7 +896,7 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* 3. AI Facial Morphology & Fit Advisor Modal (Backend Powered) */}
+      {/* Face proportions are measured and compared locally. */}
       <AIFitAdvisorModal
         isOpen={isFitAdvisorOpen}
         onClose={() => setIsFitAdvisorOpen(false)}

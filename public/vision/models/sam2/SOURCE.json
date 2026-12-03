@@ -1,0 +1,18 @@
+{
+  "model": "facebook/sam2.1-hiera-tiny",
+  "onnx": "CardAnvilModels/sam2.1-hiera-tiny-ONNX",
+  "revision": "630200ea93f7566e9d18d0cf78799da1518d3bb3",
+  "precision": "q4f16",
+  "license": "Apache-2.0",
+  "source": "https://huggingface.co/CardAnvilModels/sam2.1-hiera-tiny-ONNX",
+  "purpose": "Local prompted product-image segmentation; not image generation or 3D reconstruction",
+  "sha256": {
+    "config.json": "9813c595dfbbe73c6b40ed269a2d6252915f538b8cdef5955f48c79716414cce",
+    "preprocessor_config.json": "240c886b428d36b63bbb51b0c17ad4d2668d83ba851a04f09880a2b93f0b7349",
+    "processor_config.json": "17756f63e17f4e6a8af56dc28dabbddfa23401384b5b2e56367dc1c468db57a5",
+    "onnx/vision_encoder_q4f16.onnx": "c4092f4c02a369a94b65718ba9fd274c0dc8923e4fa10e55bc908633d4a4a794",
+    "onnx/vision_encoder_q4f16.onnx_data": "48c3dc2795f70c855fc35061b9f49431d50762c00af8c644380781f2a20eb187",
+    "onnx/prompt_encoder_mask_decoder_q4f16.onnx": "0ff3ee0406764a4c5e8f05c1b5d59de4ec292c7c2a13d64f08a7d37a2d9f697b",
+    "onnx/prompt_encoder_mask_decoder_q4f16.onnx_data": "8b204a80f601cf580f81ede775a096ecbb0c25f3d49ea592b6364ac7d67cc3d0"
+  }
+}

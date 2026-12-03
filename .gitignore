@@ -17,6 +17,10 @@ scratch/
 .env.test.local
 .env.production.local
 
+# Runtime customer/snapshot data is preserved in the encrypted device backup.
+# A fresh checkout initializes its database from server/db/seedData.ts.
+server/data/store.json
+
 # Logs
 npm-debug.log*
 yarn-debug.log*
@@ -42,3 +46,11 @@ pnpm-debug.log*
 ehthumbs.db
 Thumbs.db
 *.tsbuildinfo
+
+# Pinned local AI weights are installed by npm run prepare:optical-model.
+public/vision/models/**/*.onnx
+public/vision/models/**/*.onnx_data
+
+# Recovery keys must stay outside this public repository.
+*recovery-key*.json
+backup/**/*.key.json

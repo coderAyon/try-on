@@ -10,6 +10,8 @@ import {
   Check,
   ChevronRight,
   Camera,
+  MousePointerClick,
+  Upload,
 } from 'lucide-react';
 import { ExtensionSettings, FrameHistoryItem } from '../types';
 import { getSettings, saveSettings, getFrameHistory, clearFrameHistory } from '../utils/storage';
@@ -76,6 +78,34 @@ export const Popup: React.FC = () => {
         }
       });
     }
+  };
+
+  const handleStartPicker = () => {
+    if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const activeTab = tabs[0];
+        if (activeTab?.id && activeTab.url && !activeTab.url.startsWith('chrome') && !activeTab.url.startsWith('edge')) {
+          chrome.tabs.sendMessage(
+            activeTab.id,
+            { type: 'START_IMAGE_PICKER' },
+            () => { if (chrome.runtime?.lastError) { /* ignore */ } }
+          );
+          window.close();
+        }
+      });
+    }
+  };
+
+  const handleUploadFrameFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        handleQuickTryOn(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleClearHistory = async () => {
@@ -204,6 +234,28 @@ export const Popup: React.FC = () => {
                 <span className="lumen-store-pill">Oakley</span>
                 <span className="lumen-store-pill">Zara</span>
               </div>
+            </div>
+
+            {/* Click Any Image & Upload Buttons */}
+            <div className="lumen-action-grid">
+              <button
+                onClick={handleStartPicker}
+                className="lumen-action-tile"
+                title="Click any sunglasses image on the current page to try it on"
+              >
+                <MousePointerClick size={16} />
+                <span>Pick Image on Page</span>
+              </button>
+              <label className="lumen-action-tile" title="Upload a sunglasses photo from your device">
+                <Upload size={16} />
+                <span>Upload Frame</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleUploadFrameFile}
+                  style={{ display: 'none' }}
+                />
+              </label>
             </div>
 
             {/* Direct Image Try-On Input Card */}

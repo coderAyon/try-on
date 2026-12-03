@@ -23,12 +23,23 @@ export const MODEL_TEMPLE_WIDTH = 8.8;
 /**
  * Map product category or ID to model path in public/models/
  */
+function modelFamily(product: SunglassesProduct): string {
+  // Product identity selects a CAD asset. Category is a browsing/style filter
+  // and may change without changing the selected model or its lens identities.
+  const identities: Record<string, string> = {
+    'rayban-aviator-classic': 'Aviator', 'rayban-wayfarer-classic': 'Wayfarer',
+    'prada-symbole': 'Prada', 'matsuda-m2026': 'Matsuda',
+    'rayban-meta': 'RayBanNew', 'versace-ve4514d': 'Versace',
+  };
+  return identities[product.id] || product.category;
+}
 function getModelPath(product: SunglassesProduct): string {
-  if (product.id === 'versace-ve4514d' || product.category === 'Versace') return '/models/versace_ve4514d.glb';
-  if (product.category === 'Wayfarer') return '/models/jeeliz/frames.json';
-  if (product.category === 'Prada') return '/models/prada_silver.glb';
-  if (product.category === 'Matsuda') return '/models/matsuda.glb';
-  if (product.category === 'RayBanNew') return '/models/ray-ban_new.glb';
+  const family = modelFamily(product);
+  if (family === 'Versace') return '/models/versace_ve4514d.glb';
+  if (family === 'Wayfarer') return '/models/jeeliz/frames.json';
+  if (family === 'Prada') return '/models/prada_silver.glb';
+  if (family === 'Matsuda') return '/models/matsuda.glb';
+  if (family === 'RayBanNew') return '/models/ray-ban_new.glb';
   return '/models/aviator/premium_sunglasses.glb';
 }
 
@@ -42,7 +53,8 @@ function isLensMesh(mesh: THREE.Mesh, product: SunglassesProduct): boolean {
     RayBanNew: ['obj9_mat2_0', 'obj10_mat2_0', 'obj11_mat3_0', 'obj12_mat4_0'],
     Matsuda: ['object_14'],
   };
-  if (explicit[product.category]) return explicit[product.category].includes(node);
+  const family = modelFamily(product);
+  if (explicit[family]) return explicit[family].includes(node);
   return /lens|glass/i.test(node + ' ' + material + ' ' + mesh.parent?.name) && !/pad/i.test(node + material);
 }
 
@@ -62,7 +74,7 @@ export async function loadEyewearCADModel(
   }
   if (product.model) return loadImportedEyewear(product.model);
   const modelPath = getModelPath(product);
-  if (['Round', 'Sport', 'Cat-Eye'].includes(product.category)) {
+  if (['Round', 'Sport', 'Cat-Eye'].includes(modelFamily(product))) {
     return createSunglasses3D({ ...product, variants: [variant], activeVariantIndex: 0 }, clippingPlanes);
   }
 
@@ -121,7 +133,7 @@ export async function loadEyewearCADModel(
       modelCache.set(modelPath, cached);
     } catch (err) {
       console.warn(`Could not load eyewear model from ${modelPath}:`, err);
-      return createFallbackEyewear(product, variant, clippingPlanes);
+      throw new Error(`The original model for ${product.name} could not load. Please retry.`);
     }
   }
 
@@ -295,7 +307,7 @@ function applyPBRMaterials(
         nodeName.includes('side') ||
         parentName.includes('side') ||
         parentName.includes('plane001') ||
-        (product.category === 'Wayfarer' && nodeName === 'object_6');
+        (modelFamily(product) === 'Wayfarer' && nodeName === 'object_6');
 
       // Ear sock / temple tips
       const isEarTip =
